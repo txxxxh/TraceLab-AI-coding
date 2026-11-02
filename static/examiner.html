@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#10131b" />
+  <title>TraceLab · 考官监考台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/examiner.css" />
+</head>
+<body class="examiner-body">
+  <header class="examiner-topbar">
+    <div class="brand examiner-brand"><div class="brandmark">T<span>.</span></div><div><strong>TraceLab</strong><small>EXAMINER CONSOLE</small></div></div>
+    <div class="examiner-top-actions"><span class="sync-state"><i></i><span id="syncState">实时同步中</span></span><button class="create-exam-btn" id="openCreateExam">＋ 新建考试</button><a class="candidate-link" href="/" target="_blank">打开候选人端 ↗</a></div>
+  </header>
+  <main class="examiner-shell">
+    <aside class="candidate-panel">
+      <div class="candidate-panel-head"><div><span>SESSIONS</span><h1>候选人</h1></div><strong id="sessionCount">0</strong></div>
+      <div class="candidate-filters"><button class="active" data-filter="all">全部</button><button data-filter="waiting">待加入</button><button data-filter="active">进行中</button><button data-filter="submitted">已提交</button></div>
+      <div id="candidateList" class="candidate-list"><div class="examiner-empty">正在加载会话…</div></div>
+    </aside>
+    <section class="monitor-main">
+      <div id="noSelection" class="no-selection"><div>◎</div><h2>创建一场考试</h2><p>选择题库题目并设置规则，然后将考试码发给候选人。</p></div>
+      <div id="sessionDetail" class="hidden">
+        <div class="monitor-heading">
+          <div><div class="eyebrow"><span class="eyebrow-dot"></span> LIVE ASSESSMENT MONITOR</div><h1 id="candidateTitle">候选人</h1><p id="sessionMeta"></p></div>
+          <div class="monitor-status"><span id="elapsedTime">00:00</span><b id="detailStatus">进行中</b></div>
+        </div>
+        <div class="metric-grid">
+          <div class="metric-card"><span>操作记录</span><strong id="metricEvents">0</strong></div>
+          <div class="metric-card"><span>代码变更</span><strong id="metricEdits">0</strong></div>
+          <div class="metric-card"><span>AI 对话</span><strong id="metricAI">0</strong></div>
+          <div class="metric-card"><span>最近测试</span><strong id="metricTests">未运行</strong></div>
+        </div>
+        <div class="monitor-tabs">
+          <button class="active" data-tab="live">实时工作区</button><button data-tab="evidence">操作证据</button><button data-tab="report">评分报告</button>
+        </div>
+        <div id="liveTab" class="monitor-tab">
+          <div class="examiner-grid">
+            <section class="card-base examiner-code-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>当前代码</h3><p>app/pricing.py · 只读实时镜像</p></div></div><span id="codeSync" class="save-status">已同步</span></div><pre id="liveCode" class="live-code"></pre></section>
+            <section class="card-base examiner-side-card"><div class="card-head"><div class="section-heading"><span class="head-icon amber">✎</span><div><h3>分析笔记</h3><p>候选人的推理与验证记录</p></div></div></div><div id="liveNotes" class="live-notes">尚未填写分析笔记</div></section>
+            <section class="card-base examiner-chat-card"><div class="card-head"><div class="section-heading"><span class="head-icon purple">✦</span><div><h3>AI 协作记录</h3><p>Prompt 与模型回复</p></div></div></div><div id="liveChat" class="examiner-chat"></div></section>
+            <section class="card-base examiner-test-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">▷</span><div><h3>最近测试</h3><p>隔离执行结果</p></div></div></div><div id="liveTest" class="live-test">尚未运行测试</div></section>
+          </div>
+        </div>
+        <div id="evidenceTab" class="monitor-tab hidden"><div class="evidence-grid"><section class="card-base"><div class="card-head"><div class="section-heading"><span class="head-icon green">⌁</span><div><h3>完整时间线</h3><p>自动同步操作证据</p></div></div></div><div id="examinerTimeline" class="event-list"></div></section><section class="card-base"><div class="card-head"><div class="section-heading"><span class="head-icon amber">±</span><div><h3>累计代码 Diff</h3><p>相对初始代码</p></div></div></div><pre id="examinerDiff" class="diff-output"></pre></section></div></div>
+        <div id="reportTab" class="monitor-tab hidden"><div id="examinerReport"></div></div>
+      </div>
+    </section>
+  </main>
+  <div class="dialog-overlay hidden" id="createExamOverlay"><div class="create-exam-dialog"><div class="create-dialog-head"><div><span>EXAM SETTINGS</span><h2>新建考试</h2></div><button id="closeCreateExam">✕</button></div><label for="taskSelect">考试题目</label><select id="taskSelect"></select><div class="task-preview" id="taskPreview"></div><div class="form-two"><div><label for="durationMinutes">考试时间（分钟）</label><input id="durationMinutes" type="number" min="5" max="480" value="60" /></div><div><label for="aiLimit">AI 最多使用次数</label><input id="aiLimit" type="number" min="0" max="100" value="10" /></div></div><p class="form-hint">设置会由后端强制执行。AI 次数填 0 表示本场考试禁用 AI。</p><div class="dialog-actions"><button class="action-btn secondary" id="cancelCreateExam">取消</button><button class="action-btn primary" id="createExam">创建并生成考试码</button></div></div></div>
+  <div class="dialog-overlay hidden" id="examCreatedOverlay"><div class="create-exam-dialog code-result-dialog"><span>EXAM CREATED</span><h2>考试已创建</h2><p>将下面的考试码发送给候选人：</p><strong id="createdExamCode">------</strong><small id="createdExamSummary"></small><div class="dialog-actions"><button class="action-btn secondary" id="copyExamCode">复制考试码</button><button class="action-btn primary" id="finishCreateExam">完成</button></div></div></div>
+  <div id="examinerToast" class="toast" role="status"></div>
+  <script src="/static/examiner.js"></script>
+</body>
+</html>

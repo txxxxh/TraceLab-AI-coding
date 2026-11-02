@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#10131b" />
+  <title>TraceLab · AI Coding 考试平台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="brandmark">T<span>.</span></div><div><strong>TraceLab</strong><small>AI CODING ASSESSMENT · QWEN</small></div></div>
+      <div class="nav-label">WORKSPACE</div>
+      <nav id="nav">
+        <button class="nav-link active" data-page="workspace"><span class="navicon">▣</span><span>考试工作台</span><b>01</b></button>
+        <button class="nav-link" data-page="timeline"><span class="navicon">⌁</span><span>操作轨迹</span></button>
+        <button class="nav-link" data-page="report"><span class="navicon">▥</span><span>评分报告</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="sidebar-info"><span class="lightpoint"></span><span id="modeIndicator">DEMO MODE</span></div>
+        <div class="sidebar-card"><span class="sidebar-card-tag">MVP · v0.2</span><p>过程有据可查，能力不止一份代码。</p></div>
+        <button class="outline-btn w-full" id="newSession">退出当前考试</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb">面试者模式 <span>/</span> <strong id="breadcrumbCurrent">考试工作台</strong></div>
+        <div class="top-right"><span class="session-id" id="sessionLabel">尚未开始</span><div class="time-pill"><span class="time-dot"></span><span id="timer">60:00</span></div><span id="stateBadge" class="state-badge">未开始</span></div>
+      </header>
+
+      <div class="page" id="workspacePage">
+        <section class="intro-row">
+          <div><div class="eyebrow"><span class="eyebrow-dot"></span> APPLIED ENGINEER · PRACTICAL ASSESSMENT</div><h1>真实任务，而不只是正确答案<span class="title-dot">.</span></h1><p>阅读需求、分析问题、利用 AI、运行验证。你的每一步都有迹可循。</p></div>
+          <button id="submitBtn" class="submit-btn">提交并生成报告 <span>↗</span></button>
+        </section>
+
+        <section class="task-panel">
+          <div class="task-title"><span class="task-symbol">⌘</span><div><span class="micro-heading">CHALLENGE 01</span><h2>修复订单结算中的精度 Bug</h2></div><span class="difficulty">BUG FIX · 60 MIN</span></div>
+          <p class="task-desc">你接手了一个小型电商订单结算模块。当前代码在折扣、四舍五入和异常输入时表现不可靠。请阅读需求与测试，定位问题并修复实现。</p>
+          <div class="task-requirements"><span>考核重点</span><span class="chip">理解需求</span><span class="chip">复现问题</span><span class="chip">验证 Agent 建议</span><span class="chip">工程质量</span></div>
+        </section>
+
+        <div class="workspace-grid">
+          <section class="editor-card card-base">
+            <div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>代码编辑器</h3><p>源码、测试与需求文件</p></div></div><span class="save-status" id="saveState">● 自动保存已开启</span></div>
+            <div class="editor-layout">
+              <aside class="file-tree"><div class="tree-title">EXPLORER <span>⌄</span></div><button class="file-entry" data-file="README.md"><span class="file-icon markdown">M↓</span>README.md</button><div class="tree-folder">⌄ <span>app</span></div><button class="file-entry active" data-file="app/pricing.py"><span class="file-icon python">Py</span>pricing.py <span class="editing-dot"></span></button><div class="tree-folder">⌄ <span>tests</span></div><button class="file-entry" data-file="tests/test_pricing.py"><span class="file-icon python">Py</span>test_pricing.py</button></aside>
+              <div class="editor-main"><div class="file-tabs"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">pricing.py</span><span class="tab-close">●</span><span class="file-flag" id="readOnlyFlag">可编辑</span></div>
+                <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
+                <div class="editor-footer"><span><span class="small-green">●</span> Python 3.12</span><span id="editorFoot">UTF-8 · 自动保存</span></div>
+              </div>
+            </div>
+            <div class="editor-bottom"><button id="runTestsBtn" class="action-btn primary">▷ 运行测试</button><button id="viewDiffBtn" class="action-btn secondary">⌁ 查看代码 Diff</button><span class="test-state" id="testMiniState">尚未执行测试</span></div>
+            <div id="testConsole" class="test-console hidden"><div class="terminal-top"><span>TERMINAL / TEST OUTPUT</span><button id="closeConsole">✕</button></div><div id="testSummary" class="terminal-summary">等待运行...</div><pre id="testOutput"></pre></div>
+          </section>
+
+          <section class="agent-card card-base"><div class="card-head"><div class="section-heading"><span class="head-icon purple">✦</span><div><h3>AI Coding 助手</h3><p>分析思路 · 代码理解 · 验证建议</p></div></div><span class="ai-mode" id="agentModeTag">模拟模式</span></div>
+            <div class="agent-chat" id="agentChat"><div class="chat-start"><div class="assistant-avatar">✦</div><strong>你好，我是你的 AI 助手。</strong><p>你可以让我解释代码、分析报错或建议测试策略。<br />请记得验证我的建议。</p></div></div>
+            <div class="prompt-suggestions"><button data-prompt="帮我分析这个函数可能存在哪些精度问题，但先别直接给完整答案。">分析潜在 Bug</button><button data-prompt="我应该如何设计边界测试来验证修复？">建议边界测试</button></div>
+            <div class="agent-input"><textarea id="agentPrompt" rows="2" placeholder="向 Agent 提问... (Enter 发送，Shift+Enter 换行)"></textarea><button id="sendPrompt" aria-label="发送 Prompt">↗</button></div>
+            <div class="agent-disclaimer">✧ Prompt 和模型回复将记录在操作时间线中</div><div class="agent-connection"><button id="checkLLM" type="button">检测千问连接</button><span id="llmCheckResult">请先在根目录 .env 填写 API Key</span></div>
+          </section>
+        </div>
+
+        <section class="analysis-card card-base"><div class="analysis-header"><div class="section-heading"><span class="head-icon amber">✎</span><div><h3>问题分析与验证记录</h3><p>写下你的假设、实验、调试过程与最终判断</p></div></div><span class="analysis-hint">将作为过程评分证据</span></div><textarea id="analysisNotes" placeholder="示例：首次执行测试后，发现 0.05 打九折期望为 0.05，实际结果为 0.04。我怀疑原因是 float + round 使用了不同的舍入策略；计划改用 Decimal 并重新验证..." rows="3"></textarea><div class="analysis-foot"><span>不追求标准答案，重视可验证的推理过程</span><span id="noteCount">0 字</span></div></section>
+      </div>
+
+      <div class="page hidden" id="timelinePage"><div class="page-heading"><div class="eyebrow">EVIDENCE / ACTIVITY LOG</div><h1>操作轨迹<span class="title-dot">.</span></h1><p>系统记录代码编辑、测试运行、Agent 协作和提交行为，作为人工复核依据。</p></div><div class="two-up"><div class="card-base timeline-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">⌁</span><div><h3>完整操作时间线</h3><p id="eventCount">0 条记录</p></div></div></div><div id="eventList" class="event-list"></div></div><div class="card-base diff-card"><div class="card-head"><div class="section-heading"><span class="head-icon amber">±</span><div><h3>当前代码 Diff</h3><p>相对于初始代码的变更</p></div></div></div><pre class="diff-output" id="codeDiff">尚未修改代码</pre></div></div></div>
+
+      <div class="page hidden" id="reportPage"><div class="page-heading"><div class="eyebrow">ASSESSMENT / SCORE REPORT</div><h1>评分报告<span class="title-dot">.</span></h1><p>基于操作证据的规则化初评。人工评分项和最终决策保留给面试官。</p></div><div id="reportContent" class="report-empty card-base"><div class="empty-art">▥</div><h3>考试尚未提交</h3><p>完成编辑、验证和分析后，点击「提交并生成报告」即可查看初评。</p><button class="action-btn primary" id="backToWork">返回考试工作台</button></div></div>
+    </main>
+  </div>
+
+  <div class="overlay" id="welcomeOverlay"><div class="welcome-panel"><div class="welcome-mark">T<span>.</span></div><div class="welcome-topline">CANDIDATE MODE · TRACE THE THINKING</div><h2>加入考试<br /><em>TraceLab.</em></h2><p>请使用考官提供的考试码加入。题目、考试时长和 AI 使用次数均由考官预先设置。</p><label class="candidate-label" for="examCode">考试码</label><input class="candidate-input exam-code-input" id="examCode" maxlength="12" placeholder="例如 A1B2C3" autocomplete="one-time-code" /><label class="candidate-label" for="candidateName">候选人姓名</label><input class="candidate-input" id="candidateName" maxlength="60" placeholder="请输入姓名" autocomplete="name" /><button class="start-btn join-exam-btn" id="startSession">加入并开始考试 <span>↗</span></button><small>没有考试码？请联系考官在 <a href="/examiner" target="_blank">考官端</a> 创建考试</small></div></div>
+  <div class="dialog-overlay hidden" id="confirmOverlay"><div class="confirm-dialog"><h3 id="confirmTitle">确认提交考试？</h3><p id="confirmMessage">提交后不可继续修改代码。</p><div><button class="action-btn secondary" id="cancelConfirm">取消</button><button class="action-btn primary" id="acceptConfirm">确认</button></div></div></div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
