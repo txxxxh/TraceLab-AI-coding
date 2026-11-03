@@ -17,7 +17,7 @@ function renderList(){
   const visible=sessions.filter(s=>filter==='all'||s.status===filter);
   $('sessionCount').textContent=sessions.length;
   if(!visible.length){$('candidateList').innerHTML='<div class="examiner-empty">当前筛选下没有考试会话</div>';return;}
-  $('candidateList').innerHTML=visible.map(s=>{const result=s.last_result;const resultText=s.status==='waiting'?`考试码 ${s.exam_code} · ${s.duration_minutes} 分钟 · AI ${s.ai_limit} 次`:result?.total?`${result.passed}/${result.total} 测试通过`:'尚无有效测试';const statusText=s.status==='waiting'?'待加入':s.status==='active'?'进行中':'已提交';return `<button class="candidate-item ${s.id===selectedId?'active':''}" data-id="${escapeHTML(s.id)}"><span class="candidate-row"><strong>${escapeHTML(s.candidate_name)}</strong><span class="candidate-status ${s.status}">${statusText}</span></span><p>${formatTime(s.created_at)} · ${s.event_count} 条记录</p><p class="candidate-result">${escapeHTML(resultText)}</p></button>`;}).join('');
+  $('candidateList').innerHTML=visible.map(s=>{const result=s.last_result;const resultText=s.status==='waiting'?`共享考试入口 · 考试码 ${s.exam_code} · ${s.duration_minutes} 分钟 · AI ${s.ai_limit} 次`:result?.total?`${result.passed}/${result.total} 测试通过`:'尚无有效测试';const statusText=s.status==='waiting'?'考试入口':s.status==='active'?'进行中':'已提交';const displayName=s.status==='waiting'?`考试入口 · ${s.exam_code}`:s.candidate_name;return `<button class="candidate-item ${s.id===selectedId?'active':''}" data-id="${escapeHTML(s.id)}"><span class="candidate-row"><strong>${escapeHTML(displayName)}</strong><span class="candidate-status ${s.status}">${statusText}</span></span><p>${formatTime(s.created_at)} · ${s.event_count} 条记录</p><p class="candidate-result">${escapeHTML(resultText)}</p></button>`;}).join('');
   document.querySelectorAll('.candidate-item').forEach(button=>button.onclick=()=>selectSession(button.dataset.id));
 }
 
@@ -30,7 +30,7 @@ function renderDetail(){
   if(!selected){$('noSelection').classList.remove('hidden');$('sessionDetail').classList.add('hidden');return;}
   $('noSelection').classList.add('hidden');$('sessionDetail').classList.remove('hidden');
   const events=selected.events||[];const submitted=selected.status==='submitted';const waiting=selected.status==='waiting';
-  $('candidateTitle').textContent=selected.candidate_name;
+  $('candidateTitle').textContent=waiting?`考试入口 · ${selected.exam_code}`:selected.candidate_name;
   $('sessionMeta').textContent=`${selected.task.title} · 考试码 ${selected.exam_code||'历史会话'} · ${selected.duration_minutes} 分钟 · AI 上限 ${selected.ai_limit} 次`;
   $('elapsedTime').textContent=waiting?'等待加入':durationText(selected.started_at,submitted?selected.submission?.at:null);
   $('detailStatus').textContent=waiting?'待加入':submitted?'已提交':'进行中';$('detailStatus').classList.toggle('submitted',submitted||waiting);

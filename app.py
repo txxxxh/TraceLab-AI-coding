@@ -169,7 +169,14 @@ def setup_db():
         for name, definition in migrations.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_exam_code ON sessions(exam_code)")
+        # One exam code is intentionally reusable: each join creates an isolated
+        # candidate session. Migrate the original single-use unique index.
+        indexes = conn.execute("PRAGMA index_list(sessions)").fetchall()
+        for index in indexes:
+            if index[1] == "idx_sessions_exam_code" and index[2]:
+                conn.execute("DROP INDEX idx_sessions_exam_code")
+                break
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_exam_code ON sessions(exam_code)")
 
 
 setup_db()
@@ -331,16 +338,20 @@ def join_exam(data: JoinExam):
     if not name:
         raise HTTPException(422, "请填写候选人姓名")
     with db() as conn:
-        r = conn.execute("SELECT * FROM sessions WHERE exam_code=?", (code,)).fetchone()
+        r = conn.execute("SELECT * FROM sessions WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1", (code,)).fetchone()
         if not r:
             raise HTTPException(404, "考试码不存在，请联系考官确认")
-        if r["status"] != "waiting":
-            raise HTTPException(409, "该考试码已被使用或考试已经开始")
         started_at = now()
-        conn.execute("UPDATE sessions SET candidate_name=?,status='active',joined_at=? WHERE id=?",
-                     (name, started_at, r["id"]))
-        event(conn, r["id"], "exam_started", {"title": TASK["title"], "candidate_name": name})
-    return session_view(r["id"])
+        sid = str(uuid.uuid4())
+        conn.execute("""INSERT INTO sessions
+            (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
+             exam_code,duration_minutes,ai_limit,joined_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
+             name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at))
+        event(conn, sid, "exam_started", {"title": TASK["title"], "candidate_name": name,
+                                           "exam_template_id": r["id"]})
+    return session_view(sid)
 
 
 @app.post("/api/sessions")
