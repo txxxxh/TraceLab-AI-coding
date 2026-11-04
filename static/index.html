@@ -37,17 +37,17 @@
         </section>
 
         <section class="task-panel">
-          <div class="task-title"><span class="task-symbol">⌘</span><div><span class="micro-heading">CHALLENGE 01</span><h2>修复订单结算中的精度 Bug</h2></div><span class="difficulty">BUG FIX · 60 MIN</span></div>
-          <p class="task-desc">你接手了一个小型电商订单结算模块。当前代码在折扣、四舍五入和异常输入时表现不可靠。请阅读需求与测试，定位问题并修复实现。</p>
-          <div class="task-requirements"><span>考核重点</span><span class="chip">理解需求</span><span class="chip">复现问题</span><span class="chip">验证 Agent 建议</span><span class="chip">工程质量</span></div>
+          <div class="task-title"><span class="task-symbol">⌘</span><div><span class="micro-heading">CHALLENGE 01</span><h2 id="taskTitle">加载中…</h2></div><span class="difficulty" id="taskDifficulty">—</span></div>
+          <p class="task-desc" id="taskDesc">正在加载题目…</p>
+          <div class="task-requirements" id="taskRequirements"><span>考核重点</span></div>
         </section>
 
         <div class="workspace-grid">
           <section class="editor-card card-base">
             <div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>代码编辑器</h3><p>源码、测试与需求文件</p></div></div><span class="save-status" id="saveState">● 自动保存已开启</span></div>
             <div class="editor-layout">
-              <aside class="file-tree"><div class="tree-title">EXPLORER <span>⌄</span></div><button class="file-entry" data-file="README.md"><span class="file-icon markdown">M↓</span>README.md</button><div class="tree-folder">⌄ <span>app</span></div><button class="file-entry active" data-file="app/pricing.py"><span class="file-icon python">Py</span>pricing.py <span class="editing-dot"></span></button><div class="tree-folder">⌄ <span>tests</span></div><button class="file-entry" data-file="tests/test_pricing.py"><span class="file-icon python">Py</span>test_pricing.py</button></aside>
-              <div class="editor-main"><div class="file-tabs"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">pricing.py</span><span class="tab-close">●</span><span class="file-flag" id="readOnlyFlag">可编辑</span></div>
+              <aside class="file-tree" id="fileTree"><div class="tree-title">EXPLORER <span>⌄</span></div></aside>
+              <div class="editor-main"><div class="file-tabs"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">—</span><span class="tab-close">●</span><span class="file-flag" id="readOnlyFlag">可编辑</span></div>
                 <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
                 <div class="editor-footer"><span><span class="small-green">●</span> Python 3.12</span><span id="editorFoot">UTF-8 · 自动保存</span></div>
               </div>

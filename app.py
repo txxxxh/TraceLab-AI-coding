@@ -23,6 +23,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+from tasks import TASKS, get_task, public_task, recommend_tasks
+
 ROOT = Path(__file__).resolve().parent
 # Read secrets from .env in the project root. Host environment wins if already set.
 load_dotenv(dotenv_path=ROOT / ".env", override=False)
@@ -46,92 +48,6 @@ def agent_mode():
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(ROOT / "data" / "exam.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-STARTER = '''"""订单总价计算：请修复边界条件中的精度错误。"""
-
-
-def calculate_total(prices, discount_percent=0):
-    """返回带两位小数的金额字符串，例如 '12.30'。"""
-    subtotal = sum(float(p) for p in prices)
-    total = subtotal * (1 - discount_percent / 100)
-    return f"{round(total, 2):.2f}"
-'''
-README = '''# 小型电商结算模块
-
-你需要修复 `app/pricing.py` 中的 `calculate_total`。
-
-要求：
-1. `prices` 是由非负金额字符串组成的列表，如 `["19.99", "5.01"]`。
-2. `discount_percent` 是 0 到 100（含）的整数折扣百分比。
-3. 先求小计再打折，最终金额按十进制 `ROUND_HALF_UP` 规则保留两位小数。
-4. 返回字符串，固定保留两位小数，例如 `"0.00"`。
-5. 非法折扣或负金额应抛出 `ValueError`；空列表返回 `"0.00"`。
-
-建议：先运行已有测试复现问题，再考虑浮点数精度与输入校验。
-'''
-VISIBLE_TESTS = '''import unittest
-from app.pricing import calculate_total
-
-
-class PricingExamples(unittest.TestCase):
-    def test_ordinary_discount(self):
-        self.assertEqual(calculate_total(["19.99", "5.01"], 20), "20.00")
-
-    def test_empty_order(self):
-        self.assertEqual(calculate_total([], 0), "0.00")
-
-    def test_half_up(self):
-        self.assertEqual(calculate_total(["0.05"], 10), "0.05")
-
-
-if __name__ == "__main__":
-    unittest.main()
-'''
-HIDDEN_TESTS = '''import unittest
-from app.pricing import calculate_total
-
-
-class PricingHidden(unittest.TestCase):
-    def test_no_discount(self):
-        self.assertEqual(calculate_total(["0.10", "0.20"]), "0.30")
-
-    def test_half_up_two(self):
-        self.assertEqual(calculate_total(["0.15"], 10), "0.14")
-
-    def test_full_discount(self):
-        self.assertEqual(calculate_total(["99.99"], 100), "0.00")
-
-    def test_zero_percent(self):
-        self.assertEqual(calculate_total(["12.30"], 0), "12.30")
-
-    def test_invalid_discount(self):
-        with self.assertRaises(ValueError):
-            calculate_total(["1.00"], 101)
-        with self.assertRaises(ValueError):
-            calculate_total(["1.00"], -1)
-
-    def test_negative_price(self):
-        with self.assertRaises(ValueError):
-            calculate_total(["-0.01"], 0)
-
-    def test_big_decimal(self):
-        self.assertEqual(calculate_total(["1000000000.01", "0.01"]), "1000000000.02")
-
-
-if __name__ == "__main__":
-    unittest.main()
-'''
-TASK = {
-    "id": "engineer-pricing",
-    "role": "Applied Engineer",
-    "title": "修复订单结算中的精度 Bug",
-    "level": "初级 · 跨文件阅读 / Bug 修复",
-    "duration_minutes": 60,
-    "description": "你接手了一个小型电商订单结算模块。当前代码在折扣、四舍五入和异常输入时表现不可靠。请阅读需求与测试，定位问题并修复实现。",
-    "checklist": ["复现至少一个失败用例", "分析问题根因并记录", "修改 app/pricing.py", "重新执行测试验证修复", "提交代码与结论"],
-    "files": ["README.md", "app/pricing.py", "tests/test_pricing.py"],
-    "editable": ["app/pricing.py"],
-}
-BASE_FILES = {"README.md": README, "app/pricing.py": STARTER, "tests/test_pricing.py": VISIBLE_TESTS}
 app = FastAPI(title="TraceLab - AI Coding Exam MVP", version="0.2.0")
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 
@@ -212,13 +128,15 @@ def timeline(sid):
 
 def session_view(sid):
     r = row_or_404(sid)
+    task = get_task(r["task_id"])
     files = json.loads(r["files"])
-    edits = difflib.unified_diff(STARTER.splitlines(), files["app/pricing.py"].splitlines(),
-                                 fromfile="original/app/pricing.py", tofile="current/app/pricing.py", lineterm="")
+    entry_file = task["entry"]["file"]
+    edits = difflib.unified_diff(task["starter"][entry_file].splitlines(), files[entry_file].splitlines(),
+                                 fromfile=f"original/{entry_file}", tofile=f"current/{entry_file}", lineterm="")
     events = timeline(sid)
     ai_used = sum(1 for item in events if item["type"] == "agent_prompt")
     return {
-        "id": sid, "candidate_name": r["candidate_name"], "task": TASK,
+        "id": sid, "candidate_name": r["candidate_name"], "task": public_task(task),
         "exam_code": r["exam_code"], "status": r["status"], "created_at": r["created_at"],
         "started_at": r["joined_at"] or r["created_at"],
         "duration_minutes": r["duration_minutes"], "ai_limit": r["ai_limit"], "ai_used": ai_used,
@@ -250,7 +168,7 @@ class CreateSession(BaseModel):
 
 
 class CreateExam(BaseModel):
-    task_id: str = Field(default=TASK["id"], min_length=1, max_length=80)
+    task_id: str = Field(default=TASKS[0]["id"], min_length=1, max_length=80)
     duration_minutes: int = Field(default=60, ge=5, le=480)
     ai_limit: int = Field(default=10, ge=0, le=100)
 
@@ -278,8 +196,20 @@ def health():
 
 
 @app.get("/api/tasks")
-def tasks():
-    return [TASK]
+def tasks(role: str | None = None, level: str | None = None, type: str | None = None):
+    result = TASKS
+    if role:
+        result = [t for t in result if t["role"] == role]
+    if level:
+        result = [t for t in result if t["level"] == level]
+    if type:
+        result = [t for t in result if t["type"] == type]
+    return [public_task(t) for t in result]
+
+
+@app.get("/api/tasks/recommend")
+def recommend(role: str = ""):
+    return recommend_tasks(role)
 
 
 @app.get("/api/sessions")
@@ -315,8 +245,7 @@ def new_exam_code(conn):
 
 @app.post("/api/exams")
 def create_exam(data: CreateExam):
-    if data.task_id != TASK["id"]:
-        raise HTTPException(400, "题库中不存在该题目")
+    task = get_task(data.task_id)
     sid = str(uuid.uuid4())
     with db() as conn:
         code = new_exam_code(conn)
@@ -324,7 +253,7 @@ def create_exam(data: CreateExam):
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
              exam_code,duration_minutes,ai_limit,joined_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (sid, data.task_id, now(), "waiting", json.dumps(BASE_FILES, ensure_ascii=False), "", None, None,
+            (sid, data.task_id, now(), "waiting", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
              "等待候选人", code, data.duration_minutes, data.ai_limit, None))
         event(conn, sid, "exam_created", {"task_id": data.task_id, "duration_minutes": data.duration_minutes,
                                            "ai_limit": data.ai_limit, "exam_code": code})
@@ -349,7 +278,7 @@ def join_exam(data: JoinExam):
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
              name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at))
-        event(conn, sid, "exam_started", {"title": TASK["title"], "candidate_name": name,
+        event(conn, sid, "exam_started", {"title": get_task(r["task_id"])["title"], "candidate_name": name,
                                            "exam_template_id": r["id"]})
     return session_view(sid)
 
@@ -358,14 +287,15 @@ def join_exam(data: JoinExam):
 def create_session(data: CreateSession | None = None):
     sid = str(uuid.uuid4())
     candidate_name = (data.candidate_name if data else "未命名候选人").strip() or "未命名候选人"
+    task = TASKS[0]
     with db() as conn:
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
              duration_minutes,ai_limit,joined_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (sid, TASK["id"], now(), "active", json.dumps(BASE_FILES, ensure_ascii=False), "", None, None,
-             candidate_name, 60, 10, now()))
-        event(conn, sid, "exam_started", {"title": TASK["title"], "candidate_name": candidate_name})
+            (sid, task["id"], now(), "active", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
+             candidate_name, task["duration_minutes"], 10, now()))
+        event(conn, sid, "exam_started", {"title": task["title"], "candidate_name": candidate_name})
     return session_view(sid)
 
 
@@ -378,7 +308,8 @@ def read_session(sid: str):
 def save_file(sid: str, data: SaveFile):
     r = row_or_404(sid)
     require_active(r)
-    if data.path not in TASK["editable"]:
+    task = get_task(r["task_id"])
+    if data.path not in task["editable"]:
         raise HTTPException(403, "该文件只读")
     files = json.loads(r["files"])
     old = files[data.path]
@@ -461,14 +392,15 @@ async def call_qwen(messages, max_tokens=900):
         raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
 
 
-async def live_agent_reply(prompt, code, notes):
+async def live_agent_reply(prompt, code, notes, task):
+    readme = task["starter"].get("README.md", "")
     messages = [
         {"role": "system", "content": (
             "你是 AI Coding 考试中的编程助手，擅长 Python 调试与代码理解。"
             "根据题目和候选人的当前代码回答问题，帮助形成假设、提出验证策略。"
             "不会自动执行测试、修改文件或访问候选人本地文件系统。"
             "不能声称已经执行未执行的代码。用中文简洁回答。")},
-        {"role": "user", "content": f"题目要求:\n{README[:2200]}\n当前代码:\n{code[:12000]}\n候选人分析:\n{notes[:1000]}\n问题:\n{prompt}"},
+        {"role": "user", "content": f"题目要求:\n{readme[:2200]}\n当前代码:\n{code[:12000]}\n候选人分析:\n{notes[:1000]}\n问题:\n{prompt}"},
     ]
     return await call_qwen(messages)
 
@@ -490,12 +422,13 @@ async def ask_agent(sid: str, data: AgentPrompt):
     if used >= r["ai_limit"]:
         raise HTTPException(429, f"AI 使用次数已达到考官设置的上限（{r['ai_limit']} 次）")
     files = json.loads(r["files"])
+    task = get_task(r["task_id"])
     mode = agent_mode()
     # Record prompt before calling provider, including failures, for accountability.
     with db() as conn:
         event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode})
     if mode == "live":
-        answer, usage = await live_agent_reply(data.prompt, files["app/pricing.py"], r["notes"])
+        answer, usage = await live_agent_reply(data.prompt, files.get(task["entry"]["file"], ""), r["notes"], task)
     else:
         answer, usage = demo_agent_reply(data.prompt), {}
     with db() as conn:
@@ -507,33 +440,42 @@ async def ask_agent(sid: str, data: AgentPrompt):
             "usage": usage}
 
 
-def structural_check(code):
+def structural_check(code, entry_function):
     """Syntax-only check; never executes untrusted candidate code."""
     try:
         tree = ast.parse(code)
     except SyntaxError as ex:
         return {"status": "syntax_error", "summary": f"语法错误：第 {ex.lineno} 行 - {ex.msg}", "passed": None, "total": None, "output": ""}
-    funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "calculate_total"]
+    funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == entry_function]
     if not funcs:
-        return {"status": "structural", "summary": "结构校验：找不到 calculate_total 函数。未执行测试。", "passed": None, "total": None, "output": ""}
+        return {"status": "structural", "summary": f"结构校验：找不到 {entry_function} 函数/类。未执行测试。", "passed": None, "total": None, "output": ""}
     return {"status": "structural", "summary": "语法与入口函数检查通过。但 Docker 不可用，未实际运行任何测试。", "passed": None, "total": None, "output": ""}
 
 
-def isolated_tests(code):
-    check = structural_check(code)
+def isolated_tests(task, files):
+    entry_file = task["entry"]["file"]
+    entry_function = task["entry"]["function"]
+    code = files.get(entry_file, "")
+    check = structural_check(code, entry_function)
     if check["status"] == "syntax_error":
         return check
     if not shutil.which("docker"):
-        return structural_check(code)
+        return check
     with tempfile.TemporaryDirectory(prefix="tracelab-run-") as folder:
         work = Path(folder)
         work.chmod(0o755)  # unprivileged uid needs traversal permission
-        (work / "app").mkdir()
-        (work / "tests").mkdir()
+        (work / "app").mkdir(parents=True, exist_ok=True)
         (work / "app" / "__init__.py").write_text("", encoding="utf-8")
-        (work / "app" / "pricing.py").write_text(code, encoding="utf-8")
-        (work / "tests" / "test_examples.py").write_text(VISIBLE_TESTS, encoding="utf-8")
-        (work / "tests" / "test_hidden.py").write_text(HIDDEN_TESTS, encoding="utf-8")
+        # 1) 按 starter 的相对路径写所有初始文件（含公开测试）
+        for path, content in task["starter"].items():
+            target = work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        # 2) 用考生当前内容覆盖可编辑文件
+        for path in task["editable"]:
+            (work / path).write_text(files.get(path, ""), encoding="utf-8")
+        # 3) 写隐藏测试（绝不暴露给考生）
+        (work / "tests" / "test_hidden.py").write_text(task["hidden_tests"], encoding="utf-8")
         # IMPORTANT: no host subprocess of candidate code. Container requires local Docker daemon.
         cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -548,7 +490,7 @@ def isolated_tests(code):
         except subprocess.TimeoutExpired:
             return {"status": "timeout", "summary": "执行超时（18 秒）", "passed": 0, "total": 10, "output": ""}
         except OSError:
-            return structural_check(code)
+            return check
         output = (p.stdout + "\n" + p.stderr)[-9000:]
         # Match unittest summary, where failure and error are not part of OK.
         matches = re.search(r"Ran (\d+) tests? in", output)
@@ -571,8 +513,9 @@ def isolated_tests(code):
 def run_tests(sid: str):
     r = row_or_404(sid)
     require_active(r)
+    task = get_task(r["task_id"])
     files = json.loads(r["files"])
-    result = isolated_tests(files["app/pricing.py"])
+    result = isolated_tests(task, files)
     result["at"] = now()
     with db() as conn:
         conn.execute("UPDATE sessions SET last_result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), sid))

@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const API = '/api';
 let session = null;
-let currentFile = 'app/pricing.py';
+let currentFile = null;
 let currentPage = 'workspace';
 let codeTimer = null;
 let notesTimer = null;
@@ -41,7 +41,7 @@ function updateHeader() {
   $('sessionLabel').textContent = session? `${session.candidate_name || '候选人'} · ${session.id.slice(0,8).toUpperCase()}` : '尚未开始';
   $('stateBadge').textContent = session?(session.status==='submitted'?'已提交':'进行中'):'未开始';
   $('stateBadge').classList.toggle('done',Boolean(session && session.status==='submitted'));
-  if(session)document.querySelector('.difficulty').textContent=`BUG FIX · ${session.duration_minutes} MIN`;
+  if(session){const typeLabel=session.task.type==='bug-fix'?'BUG FIX':session.task.type==='feature'?'FEATURE':session.task.type==='algorithm'?'ALGORITHM':String(session.task.type||'').toUpperCase();$('taskDifficulty').textContent=`${typeLabel} · ${session.task.level} · ${session.duration_minutes} MIN`;}
   $('modeIndicator').textContent = session?.agent_mode==='live'?'LIVE MODEL':'DEMO MODE';
   $('agentModeTag').textContent = session?`${session.agent_mode==='live'?(session.agent_model||'千问'):'模拟'} · AI ${session.ai_used}/${session.ai_limit}`:'模拟模式';
   $('checkLLM').disabled = session?.agent_mode!=='live';
@@ -60,6 +60,26 @@ function updateHeader() {
 }
 function countLines(){const editor=$('codeEditor'); const n=editor.value.split('\n').length;$('lineGutter').textContent=Array.from({length:n},(_,i)=>i+1).join('\n');}
 function setSaveState(message){ $('saveState').textContent=message; }
+function renderTask(){
+  if(!session||!session.task)return;
+  $('taskTitle').textContent=session.task.title;
+  $('taskDesc').textContent=session.task.description;
+  $('taskRequirements').innerHTML='<span>考核重点</span>'+(session.task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('');
+}
+function renderFileTree(){
+  if(!session)return;
+  const files=session.files||{};
+  const keys=Object.keys(files);
+  const tree=$('fileTree');
+  tree.innerHTML='<div class="tree-title">EXPLORER <span>⌄</span></div>';
+  const fileEntry=(path,label)=>{const md=path.endsWith('.md');const cls=md?'markdown':'python';const icon=md?'M↓':'Py';const active=path===currentFile?' active':'';return `<button class="file-entry${active}" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(label)}</button>`;};
+  const top=keys.filter(k=>!k.includes('/'));
+  const dirs={};
+  keys.filter(k=>k.includes('/')).forEach(k=>{const d=k.split('/')[0];(dirs[d]=dirs[d]||[]).push(k);});
+  top.forEach(k=>tree.insertAdjacentHTML('beforeend',fileEntry(k,k)));
+  Object.keys(dirs).forEach(d=>{tree.insertAdjacentHTML('beforeend',`<div class="tree-folder">⌄ <span>${escapeHTML(d)}</span></div>`);dirs[d].forEach(k=>tree.insertAdjacentHTML('beforeend',fileEntry(k,k.split('/').slice(1).join('/'))));});
+  tree.querySelectorAll('.file-entry').forEach(el=>el.addEventListener('click',()=>changeFile(el.dataset.file)));
+}
 function renderFile() {
   if(!session)return;
   const editable = session.task.editable.includes(currentFile) && session.status==='active';
@@ -162,14 +182,14 @@ async function start(){
   try{
     session=await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode,candidate_name:candidateName})});
     localStorage.setItem('tracelabSession',session.id);
-    displayOverlay(false);currentFile='app/pricing.py';lastSavedNotes=session.notes;
-    renderFile();$('analysisNotes').value=session.notes;updateMiniTest();drawChat();updateHeader();switchPage('workspace');
+    displayOverlay(false);currentFile=session.task.editable[0];lastSavedNotes=session.notes;
+    renderTask();renderFileTree();renderFile();$('analysisNotes').value=session.notes;updateMiniTest();drawChat();updateHeader();switchPage('workspace');
     notify('考试开始：所有操作将自动留痕');
   }catch(e){notify(e.message);}finally{$('startSession').disabled=false;}
 }
 function queueSave(promiseFn){ pending=pending.catch(()=>{}).then(promiseFn);return pending; }
 function scheduleCodeSave(){
-  if(!session||session.status!=='active'||currentFile!=='app/pricing.py')return;
+  if(!session||session.status!=='active'||!session.task.editable.includes(currentFile))return;
   setSaveState('◌ 正在编辑...');
   clearTimeout(codeTimer);
   codeTimer=setTimeout(()=>saveCode(),650);
@@ -179,10 +199,10 @@ function saveCode(){
   if(!session||session.status!=='active')return pending;
   const code=$('codeEditor').value;
   if(code===lastSavedCode)return pending;
-  lastSavedCode=code;session.files['app/pricing.py']=code;
+  lastSavedCode=code;session.files[currentFile]=code;
   setSaveState('◌ 保存中...');
   return queueSave(async()=>{
-    await api(`/sessions/${session.id}/file`,{method:'PUT',body:JSON.stringify({path:'app/pricing.py',content:code})});
+    await api(`/sessions/${session.id}/file`,{method:'PUT',body:JSON.stringify({path:currentFile,content:code})});
     setSaveState('● 已自动保存');
   }).catch(e=>{setSaveState('! 保存失败');notify(e.message);});
 }
@@ -272,7 +292,8 @@ async function boot(){
   if(sid){try{session=await api('/sessions/'+encodeURIComponent(sid));}catch(e){localStorage.removeItem('tracelabSession');}}
   if(!session){displayOverlay(true);return;}
   displayOverlay(false);lastSavedNotes=session.notes;
-  renderFile();$('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
+  if(!currentFile||!session.task.editable.includes(currentFile))currentFile=session.task.editable[0];
+  renderTask();renderFileTree();renderFile();$('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
   drawChat();updateMiniTest();updateHeader();switchPage(session.status==='submitted'?'report':'workspace');
 }
 boot();

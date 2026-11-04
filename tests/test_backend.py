@@ -43,9 +43,9 @@ def test_examiner_lists_named_sessions_and_reads_live_state():
     assert client.get(f"/api/sessions/{sid}").json()["notes"] == "正在分析边界条件"
 
 
-def test_examiner_creates_configured_exam_and_candidate_joins_once():
+def test_examiner_creates_configured_exam_and_candidates_join():
     created = client.post("/api/exams", json={
-        "task_id": "engineer-pricing", "duration_minutes": 45, "ai_limit": 0,
+        "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0,
     })
     assert created.status_code == 200
     exam = created.json()
@@ -59,16 +59,28 @@ def test_examiner_creates_configured_exam_and_candidate_joins_once():
     assert joined.status_code == 200
     assert joined.json()["status"] == "active"
     assert joined.json()["candidate_name"] == "李同学"
-    assert client.post("/api/exams/join", json={
+    # 考试码可复用：第二位候选人加入同一场考试，得到独立 session（多人隔离）
+    joined2 = client.post("/api/exams/join", json={
         "exam_code": exam["exam_code"], "candidate_name": "另一位",
-    }).status_code == 409
-    limited = client.post(f"/api/sessions/{exam['id']}/agent", json={"prompt": "请提示一下"})
+    })
+    assert joined2.status_code == 200
+    assert joined2.json()["id"] != joined.json()["id"]
+    assert joined2.json()["candidate_name"] == "另一位"
+    # ai_limit=0：候选人调用 AI 会被拒绝
+    limited = client.post(f"/api/sessions/{joined.json()['id']}/agent", json={"prompt": "请提示一下"})
     assert limited.status_code == 429
 
 
+def test_create_exam_unknown_task_rejected():
+    assert client.post("/api/exams", json={"task_id": "no-such-task"}).status_code == 404
+
+
 def test_syntax_check_never_executes_code():
-    assert structural_check("def calculate_total(\n")["status"] == "syntax_error"
-    assert structural_check("print('hi')")["status"] == "structural"
+    assert structural_check("def calculate_total(\n", "calculate_total")["status"] == "syntax_error"
+    assert structural_check("print('hi')", "calculate_total")["status"] == "structural"
+    # 入口函数/类名可配置，支持类入口（如 LRUCache）
+    assert structural_check("class LRUCache:\n    pass\n", "LRUCache")["status"] == "structural"
+    assert structural_check("def two_sum(a, b):\n    pass\n", "calculate_total")["status"] == "structural"
 
 
 def test_score_logic():
@@ -160,3 +172,28 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
     r=client.post('/api/llm/check')
     assert r.status_code == 400
     assert '.env' in r.json()['detail']
+
+
+def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
+    tasks = client.get("/api/tasks").json()
+    assert len(tasks) >= 6
+    for t in tasks:
+        assert "hidden_tests" not in t
+        assert t.get("id")
+        assert t.get("title")
+        assert t.get("type") in ("bug-fix", "feature", "algorithm")
+
+
+def test_tasks_filter_by_role():
+    backend = client.get("/api/tasks", params={"role": "后端工程师"}).json()
+    assert backend
+    assert all(t["role"] == "后端工程师" for t in backend)
+
+
+def test_recommend_algorithm_role_ranks_algorithm_first():
+    recs = client.get("/api/tasks/recommend", params={"role": "算法工程师"}).json()
+    assert recs
+    assert recs[0]["task"]["type"] == "algorithm"
+    assert recs[0]["score"] >= recs[-1]["score"]
+    for r in recs:
+        assert "hidden_tests" not in r["task"]
