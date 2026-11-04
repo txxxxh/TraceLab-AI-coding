@@ -6,9 +6,10 @@ let selected = null;
 let filter = 'all';
 let refreshing = false;
 let tasks = [];
+let allTasks = [];
 
 function escapeHTML(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-async function api(path,options={}){const response=await fetch(API+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});let body={};try{body=await response.json();}catch(e){}if(!response.ok)throw new Error(body.detail||`请求失败：${response.status}`);return body;}
+async function api(path,options={}){const response=await fetch(API+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});let body={};try{body=await response.json();}catch(e){}if(response.status===401){location.href='/login';throw new Error('请先登录');}if(response.status===403){location.href='/';throw new Error(body.detail||'无权访问');}if(!response.ok)throw new Error(body.detail||`请求失败：${response.status}`);return body;}
 function formatTime(iso){const d=new Date(iso);return Number.isNaN(d.getTime())?iso:d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});}
 function durationText(start,end){const seconds=Math.max(0,Math.floor((new Date(end||Date.now())-new Date(start))/1000));return `${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;}
 function eventInfo(event){const d=event.detail||{};switch(event.type){case'exam_started':return['考试开始',d.candidate_name||d.title,'▶'];case'code_edited':return['代码已更新',`${d.path} · +${d.added} / -${d.removed} 行`,'±'];case'analysis_updated':return['分析记录更新',`${d.chars} 字 · ${d.preview||''}`,'✎'];case'agent_prompt':return['向 AI 提问',d.prompt,'✦'];case'agent_reply':return['AI 已回复',`${d.mode==='demo'?'模拟':'真实模型'} · ${(d.answer||'').slice(0,180)}`,'↳'];case'tests_ran':return['执行测试',d.summary,'▷'];case'exam_submitted':return['提交考试',`自动评分小计：${d.auto_subtotal} 分`,'✓'];default:return[event.type,JSON.stringify(d),'○'];}}
@@ -53,6 +54,10 @@ function fillTaskSelect(list,recommended){
   $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
   renderTaskPreview(list[0]);
 }
+function fillRoleSelect(list){
+  const roles=[...new Set(list.map(t=>t.role).filter(Boolean))];
+  $('roleSelect').innerHTML='<option value="">全部岗位</option>'+roles.map(role=>`<option value="${escapeHTML(role)}">${escapeHTML(role)}</option>`).join('');
+}
 async function applyRoleRecommendation(){
   const role=$('roleSelect').value;
   try{
@@ -68,14 +73,19 @@ async function applyRoleRecommendation(){
   }catch(e){setSyncError('推荐加载失败');}
 }
 async function openCreateDialog(){
-  try{if(!tasks.length)tasks=await api('/tasks');$('roleSelect').value='';fillTaskSelect(tasks,false);$('createExamOverlay').classList.remove('hidden');}catch(e){setSyncError('题库加载失败');}
+  try{if(!allTasks.length){allTasks=await api('/tasks');fillRoleSelect(allTasks);}tasks=allTasks;$('roleSelect').value='';fillTaskSelect(tasks,false);$('createExamOverlay').classList.remove('hidden');}catch(e){setSyncError('题库加载失败');}
 }
 async function createExam(){const taskId=$('taskSelect').value;const duration=Number($('durationMinutes').value);const aiLimit=Number($('aiLimit').value);const button=$('createExam');button.disabled=true;try{const exam=await api('/exams',{method:'POST',body:JSON.stringify({task_id:taskId,duration_minutes:duration,ai_limit:aiLimit})});closeCreateDialog();$('createdExamCode').textContent=exam.exam_code;$('createdExamSummary').textContent=`${exam.task.title} · ${exam.duration_minutes} 分钟 · AI 最多 ${exam.ai_limit} 次`;$('examCreatedOverlay').classList.remove('hidden');selectedId=exam.id;await refresh();}catch(e){alert(e.message);}finally{button.disabled=false;}}
 function setSyncError(message){document.querySelector('.sync-state').classList.add('error');$('syncState').textContent=message||'同步失败';}
+async function openCandidateRecords(){
+  $('candidateRecordsOverlay').classList.remove('hidden');$('candidateRecords').innerHTML='<div class="examiner-empty">正在加载考生档案…</div>';
+  try{const users=await api('/candidates');$('candidateRecords').innerHTML=users.length?users.map(u=>`<section class="record-person"><div class="record-person-head"><span>${escapeHTML(u.display_name.slice(0,1))}</span><div><strong>${escapeHTML(u.display_name)}</strong><small>@${escapeHTML(u.username)} · ${u.attended?`参加 ${u.exam_count} 场考试`:'尚未参加考试'}</small></div></div><div class="record-exams">${u.exams.length?u.exams.map(e=>`<div><p><b>${escapeHTML(e.task_title)}</b><span>${escapeHTML(e.task_role)}</span></p><p><span>考试码 ${escapeHTML(e.exam_code||'—')}</span><em class="record-status ${e.status}">${e.status==='submitted'?'已提交':e.status==='active'?'进行中':'待开始'}</em></p></div>`).join(''):'<div class="record-empty">暂无考试记录</div>'}</div></section>`).join(''):'<div class="examiner-empty">暂无已注册考生</div>';}catch(e){$('candidateRecords').innerHTML=`<div class="examiner-empty">${escapeHTML(e.message)}</div>`;}
+}
 async function refresh(){
   if(refreshing)return;refreshing=true;
   try{sessions=await api('/sessions');document.querySelector('.sync-state').classList.remove('error');$('syncState').textContent='实时同步中';if(!selectedId&&sessions.length)selectedId=sessions[0].id;renderList();if(selectedId){const exists=sessions.some(s=>s.id===selectedId);if(!exists){selectedId=null;selected=null;}else selected=await api('/sessions/'+encodeURIComponent(selectedId));}renderDetail();}
   catch(e){setSyncError('同步失败');}finally{refreshing=false;}
 }
-function setup(){document.querySelectorAll('.candidate-filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('.candidate-filters button').forEach(x=>x.classList.toggle('active',x===b));renderList();});document.querySelectorAll('.monitor-tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.monitor-tabs button').forEach(x=>x.classList.toggle('active',x===b));['live','evidence','report'].forEach(name=>$(name+'Tab').classList.toggle('hidden',name!==b.dataset.tab));});$('openCreateExam').onclick=openCreateDialog;$('closeCreateExam').onclick=closeCreateDialog;$('cancelCreateExam').onclick=closeCreateDialog;$('createExam').onclick=createExam;$('roleSelect').onchange=applyRoleRecommendation;$('taskSelect').onchange=()=>{const id=$('taskSelect').value;const task=tasks.find(t=>t.id===id);renderTaskPreview(task);};$('finishCreateExam').onclick=()=>$('examCreatedOverlay').classList.add('hidden');$('copyExamCode').onclick=async()=>{try{await navigator.clipboard.writeText($('createdExamCode').textContent);$('copyExamCode').textContent='已复制';}catch(e){$('copyExamCode').textContent='请手动复制';}};setInterval(refresh,2000);setInterval(()=>{if(selected)renderDetail();},1000);refresh();}
-setup();
+function setup(){document.querySelectorAll('.candidate-filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('.candidate-filters button').forEach(x=>x.classList.toggle('active',x===b));renderList();});document.querySelectorAll('.monitor-tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.monitor-tabs button').forEach(x=>x.classList.toggle('active',x===b));['live','evidence','report'].forEach(name=>$(name+'Tab').classList.toggle('hidden',name!==b.dataset.tab));});$('openCreateExam').onclick=openCreateDialog;$('closeCreateExam').onclick=closeCreateDialog;$('cancelCreateExam').onclick=closeCreateDialog;$('createExam').onclick=createExam;$('roleSelect').onchange=applyRoleRecommendation;$('taskSelect').onchange=()=>{const id=$('taskSelect').value;const task=tasks.find(t=>t.id===id);renderTaskPreview(task);};$('finishCreateExam').onclick=()=>$('examCreatedOverlay').classList.add('hidden');$('copyExamCode').onclick=async()=>{try{await navigator.clipboard.writeText($('createdExamCode').textContent);$('copyExamCode').textContent='已复制';}catch(e){$('copyExamCode').textContent='请手动复制';}};$('openCandidates').onclick=openCandidateRecords;$('closeCandidates').onclick=()=>$('candidateRecordsOverlay').classList.add('hidden');$('examinerLogout').onclick=async()=>{await api('/auth/logout',{method:'POST'});location.href='/login';};setInterval(refresh,2000);setInterval(()=>{if(selected)renderDetail();},1000);refresh();}
+async function boot(){const user=await api('/auth/me');$('examinerName').textContent=user.display_name;$('examinerUsername').textContent='@'+user.username;setup();}
+boot();

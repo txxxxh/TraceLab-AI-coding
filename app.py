@@ -1,24 +1,28 @@
-"""AI Coding interview MVP. Run: uvicorn app:app --reload --port 8000.
+"""TraceLab AI Coding exam platform. Run: uvicorn app:app --reload --port 8000.
 
-Educational demo: no authentication, no multi-tenant isolation. Do NOT deploy publicly.
+Includes SQLite accounts, role-based access, exam codes and candidate records.
 """
 import ast
+import hashlib
+import hmac
 import difflib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -50,6 +54,73 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="TraceLab - AI Coding Exam MVP", version="0.2.0")
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
+
+TEST_MAX_CONCURRENT = max(1, int(os.getenv("TEST_MAX_CONCURRENT", "4")))
+TEST_MAX_QUEUED = max(1, int(os.getenv("TEST_MAX_QUEUED", "32")))
+TEST_QUEUE_TIMEOUT = max(30, int(os.getenv("TEST_QUEUE_TIMEOUT", "180")))
+
+
+class DockerTestQueue:
+    """Process-local FIFO gate for Docker test runs.
+
+    The MVP runs one Uvicorn worker. A distributed deployment should replace
+    this with a shared queue such as Redis/RQ or Celery.
+    """
+
+    def __init__(self, max_concurrent, max_queued, wait_timeout):
+        self.max_concurrent = max_concurrent
+        self.max_queued = max_queued
+        self.wait_timeout = wait_timeout
+        self._condition = threading.Condition()
+        self._waiting = []
+        self._active = set()
+
+    def acquire(self, sid):
+        started = time.monotonic()
+        with self._condition:
+            if sid in self._active or sid in self._waiting:
+                raise HTTPException(409, "该候选人的测试已经在排队或执行中")
+            if len(self._waiting) >= self.max_queued:
+                raise HTTPException(429, "测试等待队列已满，请稍后重试")
+            self._waiting.append(sid)
+            while True:
+                is_next = self._waiting and self._waiting[0] == sid
+                if is_next and len(self._active) < self.max_concurrent:
+                    self._waiting.pop(0)
+                    self._active.add(sid)
+                    return time.monotonic() - started
+                remaining = self.wait_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    if sid in self._waiting:
+                        self._waiting.remove(sid)
+                    self._condition.notify_all()
+                    raise HTTPException(504, "测试排队超时，请稍后重试")
+                self._condition.wait(timeout=remaining)
+
+    def release(self, sid):
+        with self._condition:
+            self._active.discard(sid)
+            self._condition.notify_all()
+
+    def status(self, sid):
+        with self._condition:
+            if sid in self._active:
+                state, position = "running", 0
+            elif sid in self._waiting:
+                state, position = "queued", self._waiting.index(sid) + 1
+            else:
+                state, position = "idle", None
+            return {
+                "state": state,
+                "position": position,
+                "active": len(self._active),
+                "queued": len(self._waiting),
+                "max_concurrent": self.max_concurrent,
+                "max_queued": self.max_queued,
+            }
+
+
+TEST_QUEUE = DockerTestQueue(TEST_MAX_CONCURRENT, TEST_MAX_QUEUED, TEST_QUEUE_TIMEOUT)
 
 
 def now():
@@ -93,9 +164,81 @@ def setup_db():
                 conn.execute("DROP INDEX idx_sessions_exam_code")
                 break
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_exam_code ON sessions(exam_code)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            display_name TEXT NOT NULL, password_hash TEXT NOT NULL,
+            password_salt TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('candidate','examiner')),
+            created_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id))""")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        for name in ("user_id", "created_by_user_id"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_creator ON sessions(created_by_user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_auth_user ON auth_sessions(user_id)")
 
 
 setup_db()
+
+AUTH_COOKIE = "tracelab_auth"
+AUTH_MAX_AGE = 7 * 24 * 60 * 60
+
+
+def public_user(row):
+    return {"id": row["id"], "username": row["username"],
+            "display_name": row["display_name"], "role": row["role"]}
+
+
+def password_digest(password, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 240_000)
+    return salt.hex(), digest.hex()
+
+
+def current_user(request, required=True):
+    token = request.cookies.get(AUTH_COOKIE, "")
+    if token:
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with db() as conn:
+            row = conn.execute("""SELECT u.* FROM auth_sessions a JOIN users u ON u.id=a.user_id
+                WHERE a.token_hash=? AND a.expires_at>?""", (token_hash, now())).fetchone()
+        if row:
+            return row
+    if required:
+        raise HTTPException(401, "请先登录")
+    return None
+
+
+def require_role(request, role):
+    user = current_user(request)
+    if user["role"] != role:
+        name = "考官" if role == "examiner" else "考生"
+        raise HTTPException(403, f"该功能仅限{name}账号")
+    return user
+
+
+def authorize_session(request, sid, examiner_read=False):
+    user = current_user(request)
+    row = row_or_404(sid)
+    if user["role"] == "examiner" and examiner_read:
+        return row, user
+    if user["role"] != "candidate" or row["user_id"] != user["id"]:
+        raise HTTPException(403, "你无权访问该考试记录")
+    return row, user
+
+
+def create_login(conn, user_id, response):
+    token = secrets.token_urlsafe(32)
+    conn.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (now(),))
+    conn.execute("INSERT INTO auth_sessions VALUES(?,?,?,?)",
+                 (hashlib.sha256(token.encode()).hexdigest(), user_id, now(),
+                  (datetime.now(timezone.utc) + timedelta(seconds=AUTH_MAX_AGE)).isoformat(timespec="seconds")))
+    response.set_cookie(AUTH_COOKIE, token, max_age=AUTH_MAX_AGE, httponly=True,
+                        samesite="lax", secure=False)
 
 
 def event(conn, sid, kind, detail):
@@ -175,16 +318,96 @@ class CreateExam(BaseModel):
 
 class JoinExam(BaseModel):
     exam_code: str = Field(min_length=4, max_length=12)
-    candidate_name: str = Field(min_length=1, max_length=60)
+    candidate_name: str | None = Field(default=None, max_length=60)
+
+
+class RegisterAccount(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_\-]+$")
+    display_name: str = Field(min_length=1, max_length=60)
+    password: str = Field(min_length=6, max_length=128)
+    role: str = Field(pattern=r"^(candidate|examiner)$")
+
+
+class LoginAccount(BaseModel):
+    username: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.get("/login")
+def login_page(request: Request):
+    user = current_user(request, required=False)
+    if user:
+        return RedirectResponse("/examiner" if user["role"] == "examiner" else "/")
+    return FileResponse(ROOT / "static" / "login.html")
+
+
+@app.post("/api/auth/register")
+def register(data: RegisterAccount, response: Response):
+    username = data.username.strip()
+    display_name = data.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "请填写姓名")
+    salt, digest = password_digest(data.password)
+    user_id = str(uuid.uuid4())
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+            raise HTTPException(409, "用户名已注册，请直接登录")
+        conn.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?)",
+                     (user_id, username, display_name, digest, salt, data.role, now()))
+        create_login(conn, user_id, response)
+    return {"id": user_id, "username": username, "display_name": display_name,
+            "role": data.role, "redirect": "/examiner" if data.role == "examiner" else "/"}
+
+
+@app.post("/api/auth/login")
+def login(data: LoginAccount, response: Response):
+    with db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE",
+                            (data.username.strip(),)).fetchone()
+        if not user:
+            raise HTTPException(404, "账号不存在，请先注册")
+        _, digest = password_digest(data.password, user["password_salt"])
+        if not hmac.compare_digest(digest, user["password_hash"]):
+            raise HTTPException(401, "用户名或密码错误")
+        create_login(conn, user["id"], response)
+    result = public_user(user)
+    result["redirect"] = "/examiner" if user["role"] == "examiner" else "/"
+    return result
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get(AUTH_COOKIE, "")
+    if token:
+        with db() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash=?",
+                         (hashlib.sha256(token.encode()).hexdigest(),))
+    response.delete_cookie(AUTH_COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(request: Request):
+    return public_user(current_user(request))
 
 
 @app.get("/")
-def index():
+def index(request: Request):
+    user = current_user(request, required=False)
+    if not user:
+        return RedirectResponse("/login")
+    if user["role"] == "examiner":
+        return RedirectResponse("/examiner")
     return FileResponse(ROOT / "static" / "index.html")
 
 
 @app.get("/examiner")
-def examiner_index():
+def examiner_index(request: Request):
+    user = current_user(request, required=False)
+    if not user:
+        return RedirectResponse("/login")
+    if user["role"] != "examiner":
+        return RedirectResponse("/")
     return FileResponse(ROOT / "static" / "examiner.html")
 
 
@@ -196,7 +419,8 @@ def health():
 
 
 @app.get("/api/tasks")
-def tasks(role: str | None = None, level: str | None = None, type: str | None = None):
+def tasks(request: Request, role: str | None = None, level: str | None = None, type: str | None = None):
+    current_user(request)
     result = TASKS
     if role:
         result = [t for t in result if t["role"] == role]
@@ -208,12 +432,14 @@ def tasks(role: str | None = None, level: str | None = None, type: str | None = 
 
 
 @app.get("/api/tasks/recommend")
-def recommend(role: str = ""):
+def recommend(request: Request, role: str = ""):
+    require_role(request, "examiner")
     return recommend_tasks(role)
 
 
 @app.get("/api/sessions")
-def list_sessions():
+def list_sessions(request: Request):
+    require_role(request, "examiner")
     with db() as conn:
         rows = conn.execute("""SELECT s.id,s.candidate_name,s.exam_code,s.duration_minutes,s.ai_limit,
             s.created_at,s.joined_at,s.status,s.last_result,s.submission,
@@ -235,6 +461,40 @@ def list_sessions():
     return result
 
 
+@app.get("/api/candidates")
+def candidate_records(request: Request):
+    require_role(request, "examiner")
+    with db() as conn:
+        users = conn.execute("SELECT id,username,display_name,created_at FROM users WHERE role='candidate' ORDER BY created_at DESC").fetchall()
+        rows = conn.execute("""SELECT id,user_id,task_id,exam_code,status,created_at,joined_at,submission
+            FROM sessions WHERE user_id IS NOT NULL ORDER BY created_at DESC""").fetchall()
+    by_user = {}
+    for row in rows:
+        task = get_task(row["task_id"])
+        by_user.setdefault(row["user_id"], []).append({
+            "id": row["id"], "exam_code": row["exam_code"], "status": row["status"],
+            "created_at": row["created_at"], "started_at": row["joined_at"],
+            "submitted_at": json.loads(row["submission"])["at"] if row["submission"] else None,
+            "task_title": task["title"], "task_role": task["role"],
+        })
+    return [{**dict(user), "attended": bool(by_user.get(user["id"])),
+             "exam_count": len(by_user.get(user["id"], [])), "exams": by_user.get(user["id"], [])}
+            for user in users]
+
+
+@app.get("/api/my/exams")
+def my_exams(request: Request):
+    user = require_role(request, "candidate")
+    with db() as conn:
+        rows = conn.execute("""SELECT id,task_id,exam_code,status,created_at,joined_at,submission
+            FROM sessions WHERE user_id=? ORDER BY created_at DESC""", (user["id"],)).fetchall()
+    return [{"id": r["id"], "exam_code": r["exam_code"], "status": r["status"],
+             "created_at": r["created_at"], "started_at": r["joined_at"],
+             "submitted_at": json.loads(r["submission"])["at"] if r["submission"] else None,
+             "task_title": get_task(r["task_id"])["title"], "task_role": get_task(r["task_id"])["role"]}
+            for r in rows]
+
+
 def new_exam_code(conn):
     for _ in range(10):
         code = uuid.uuid4().hex[:6].upper()
@@ -244,28 +504,50 @@ def new_exam_code(conn):
 
 
 @app.post("/api/exams")
-def create_exam(data: CreateExam):
+def create_exam(data: CreateExam, request: Request):
+    user = require_role(request, "examiner")
     task = get_task(data.task_id)
     sid = str(uuid.uuid4())
     with db() as conn:
         code = new_exam_code(conn)
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             exam_code,duration_minutes,ai_limit,joined_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             exam_code,duration_minutes,ai_limit,joined_at,created_by_user_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, data.task_id, now(), "waiting", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
-             "等待候选人", code, data.duration_minutes, data.ai_limit, None))
+             "等待候选人", code, data.duration_minutes, data.ai_limit, None, user["id"]))
         event(conn, sid, "exam_created", {"task_id": data.task_id, "duration_minutes": data.duration_minutes,
                                            "ai_limit": data.ai_limit, "exam_code": code})
     return session_view(sid)
 
 
+@app.get("/api/exams/{exam_code}/preview")
+def preview_exam(exam_code: str, request: Request):
+    require_role(request, "candidate")
+    code = exam_code.strip().upper()
+    with db() as conn:
+        r = conn.execute(
+            "SELECT task_id,duration_minutes,ai_limit FROM sessions "
+            "WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1",
+            (code,),
+        ).fetchone()
+    if not r:
+        raise HTTPException(404, "考试码不存在，请联系考官确认")
+    task = get_task(r["task_id"])
+    return {
+        "exam_code": code,
+        "pending_count": 1,
+        "task": public_task(task),
+        "duration_minutes": r["duration_minutes"],
+        "ai_limit": r["ai_limit"],
+    }
+
+
 @app.post("/api/exams/join")
-def join_exam(data: JoinExam):
+def join_exam(data: JoinExam, request: Request):
+    user = require_role(request, "candidate")
     code = data.exam_code.strip().upper()
-    name = data.candidate_name.strip()
-    if not name:
-        raise HTTPException(422, "请填写候选人姓名")
+    name = user["display_name"]
     with db() as conn:
         r = conn.execute("SELECT * FROM sessions WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1", (code,)).fetchone()
         if not r:
@@ -274,39 +556,42 @@ def join_exam(data: JoinExam):
         sid = str(uuid.uuid4())
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             exam_code,duration_minutes,ai_limit,joined_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             exam_code,duration_minutes,ai_limit,joined_at,user_id,created_by_user_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
-             name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at))
+             name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at,
+             user["id"], r["created_by_user_id"]))
         event(conn, sid, "exam_started", {"title": get_task(r["task_id"])["title"], "candidate_name": name,
                                            "exam_template_id": r["id"]})
     return session_view(sid)
 
 
 @app.post("/api/sessions")
-def create_session(data: CreateSession | None = None):
+def create_session(request: Request, data: CreateSession | None = None):
+    user = require_role(request, "candidate")
     sid = str(uuid.uuid4())
-    candidate_name = (data.candidate_name if data else "未命名候选人").strip() or "未命名候选人"
+    candidate_name = user["display_name"]
     task = TASKS[0]
     with db() as conn:
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             duration_minutes,ai_limit,joined_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+             duration_minutes,ai_limit,joined_at,user_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, task["id"], now(), "active", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
-             candidate_name, task["duration_minutes"], 10, now()))
+             candidate_name, task["duration_minutes"], 10, now(), user["id"]))
         event(conn, sid, "exam_started", {"title": task["title"], "candidate_name": candidate_name})
     return session_view(sid)
 
 
 @app.get("/api/sessions/{sid}")
-def read_session(sid: str):
+def read_session(sid: str, request: Request):
+    authorize_session(request, sid, examiner_read=True)
     return session_view(sid)
 
 
 @app.put("/api/sessions/{sid}/file")
-def save_file(sid: str, data: SaveFile):
-    r = row_or_404(sid)
+def save_file(sid: str, data: SaveFile, request: Request):
+    r, _ = authorize_session(request, sid)
     require_active(r)
     task = get_task(r["task_id"])
     if data.path not in task["editable"]:
@@ -326,8 +611,8 @@ def save_file(sid: str, data: SaveFile):
 
 
 @app.put("/api/sessions/{sid}/notes")
-def save_notes(sid: str, data: Notes):
-    r = row_or_404(sid)
+def save_notes(sid: str, data: Notes, request: Request):
+    r, _ = authorize_session(request, sid)
     require_active(r)
     if r["notes"] != data.text:
         with db() as conn:
@@ -406,8 +691,9 @@ async def live_agent_reply(prompt, code, notes, task):
 
 
 @app.post("/api/llm/check")
-async def check_llm_connection():
+async def check_llm_connection(request: Request):
     """Small paid live API call to verify key, endpoint and model."""
+    require_role(request, "candidate")
     if agent_mode() != "live":
         raise HTTPException(400, "尚未配置 API Key：请编辑根目录 .env，并重启后再检测。")
     _, usage = await call_qwen([{"role": "user", "content": "请只回复：连接成功"}], max_tokens=24)
@@ -415,8 +701,8 @@ async def check_llm_connection():
 
 
 @app.post("/api/sessions/{sid}/agent")
-async def ask_agent(sid: str, data: AgentPrompt):
-    r = row_or_404(sid)
+async def ask_agent(sid: str, data: AgentPrompt, request: Request):
+    r, _ = authorize_session(request, sid)
     require_active(r)
     used = sum(1 for item in timeline(sid) if item["type"] == "agent_prompt")
     if used >= r["ai_limit"]:
@@ -526,18 +812,30 @@ def isolated_tests(task, files):
                 "passed": passed, "total": total, "output": output}
 
 
+@app.get("/api/sessions/{sid}/test-queue")
+async def test_queue_status(sid: str, request: Request):
+    authorize_session(request, sid)
+    return TEST_QUEUE.status(sid)
+
+
 @app.post("/api/sessions/{sid}/tests")
-def run_tests(sid: str):
-    r = row_or_404(sid)
+def run_tests(sid: str, request: Request):
+    r, _ = authorize_session(request, sid)
     require_active(r)
     task = get_task(r["task_id"])
     files = json.loads(r["files"])
-    result = isolated_tests(task, files)
+    queue_wait = TEST_QUEUE.acquire(sid)
+    try:
+        result = isolated_tests(task, files)
+    finally:
+        TEST_QUEUE.release(sid)
     result["at"] = now()
+    result["queue_wait_seconds"] = round(queue_wait, 2)
     with db() as conn:
         conn.execute("UPDATE sessions SET last_result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), sid))
         event(conn, sid, "tests_ran", {"status": result["status"], "passed": result["passed"],
-                                       "total": result["total"], "summary": result["summary"]})
+                                       "total": result["total"], "summary": result["summary"],
+                                       "queue_wait_seconds": result["queue_wait_seconds"]})
     return result
 
 
@@ -567,8 +865,8 @@ def score_session(events, result, notes):
 
 
 @app.post("/api/sessions/{sid}/submit")
-def submit(sid: str):
-    r = row_or_404(sid)
+def submit(sid: str, request: Request):
+    r, _ = authorize_session(request, sid)
     if r["status"] == "submitted":
         return session_view(sid)
     events = timeline(sid)

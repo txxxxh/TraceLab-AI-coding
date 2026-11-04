@@ -45,7 +45,7 @@ def public_task(task):
 
 
 def recommend_tasks(role):
-    """纯规则岗位推荐：岗位精确匹配 + 题型偏好打分，降序返回。"""
+    """按岗位严格筛选，再按题型偏好排序。"""
     if not role:
         return [{"task": public_task(t), "score": 0, "reason": ""} for t in TASKS]
     pref = ROLE_TYPE_PREF.get(role, {})

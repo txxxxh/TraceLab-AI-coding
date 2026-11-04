@@ -1,0 +1,15 @@
+/* Keep the exam IDE inside one viewport. Each content pane scrolls independently. */
+.ide-shell:not(.hidden){position:fixed;inset:0;width:100vw;height:100dvh;min-height:0;overflow:hidden}
+.ide-titlebar{flex:0 0 52px;min-height:52px;overflow:hidden}
+.ide-body{height:calc(100dvh - 52px);min-height:0;overflow:hidden}
+.activity-bar,.explorer,.editor-pane,.agent-pane{height:100%;min-height:0;overflow:hidden}
+.explorer{display:flex}.file-tree{min-height:0;overflow:auto}.task-brief{flex:0 0 auto}
+.editor-pane{display:flex}.editor-tabs,.editor-toolbar,.notes-panel,.statusbar,.test-console{flex-shrink:0}
+.code-surface{flex:1 1 auto;min-height:80px;overflow:hidden}.code-surface textarea{height:100%;overflow:auto}
+.editor-toolbar{position:relative;z-index:2;background:#1e1e1e}
+.test-console{max-height:min(230px,28vh);overflow:hidden}.test-console pre{overflow:auto}
+.notes-panel{height:112px;overflow:hidden}.notes-panel textarea{height:68px;min-height:68px;resize:none;overflow:auto}
+.agent-pane{display:flex}.agent-head,.prompt-suggestions,.agent-input,.agent-connection{flex:0 0 auto}
+.agent-chat{flex:1 1 auto;height:auto;max-height:none;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.agent-input textarea{max-height:110px;overflow-y:auto;resize:none}
+@media(max-width:900px){.ide-body{grid-template-columns:42px minmax(320px,1fr) minmax(260px,34vw);overflow-x:auto}.explorer{display:none}.agent-pane{grid-column:auto;grid-row:auto;min-height:0}}

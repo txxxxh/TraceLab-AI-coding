@@ -1,14 +1,35 @@
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 
 TEMP_DIR = tempfile.TemporaryDirectory()
 os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
+os.environ["LLM_API_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app, isolated_tests, structural_check, score_session  # noqa: E402
+from app import app, isolated_tests, structural_check, score_session, DockerTestQueue  # noqa: E402
 
 client = TestClient(app)
+examiner_client = TestClient(app)
+assert client.post("/api/auth/register", json={
+    "username": "candidate", "display_name": "测试考生", "password": "secret88", "role": "candidate",
+}).status_code == 200
+assert examiner_client.post("/api/auth/register", json={
+    "username": "examiner", "display_name": "测试考官", "password": "secret88", "role": "examiner",
+}).status_code == 200
+
+
+def test_auth_errors_and_role_isolation():
+    guest = TestClient(app)
+    assert guest.post("/api/auth/login", json={"username": "missing", "password": "secret88"}).json()["detail"] == "账号不存在，请先注册"
+    wrong = guest.post("/api/auth/login", json={"username": "candidate", "password": "wrong-password"})
+    assert wrong.status_code == 401
+    assert wrong.json()["detail"] == "用户名或密码错误"
+    assert client.get("/examiner", follow_redirects=False).headers["location"] == "/"
+    assert client.get("/api/sessions").status_code == 403
+    assert examiner_client.post("/api/sessions").status_code == 403
 
 
 def test_lifecycle_and_events():
@@ -33,18 +54,18 @@ def test_examiner_lists_named_sessions_and_reads_live_state():
     created = client.post("/api/sessions", json={"candidate_name": "张同学"})
     assert created.status_code == 200
     sid = created.json()["id"]
-    assert created.json()["candidate_name"] == "张同学"
+    assert created.json()["candidate_name"] == "测试考生"
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "正在分析边界条件"}).status_code == 200
-    sessions = client.get("/api/sessions").json()
+    sessions = examiner_client.get("/api/sessions").json()
     summary = next(item for item in sessions if item["id"] == sid)
-    assert summary["candidate_name"] == "张同学"
+    assert summary["candidate_name"] == "测试考生"
     assert summary["status"] == "active"
     assert summary["event_count"] >= 2
-    assert client.get(f"/api/sessions/{sid}").json()["notes"] == "正在分析边界条件"
+    assert examiner_client.get(f"/api/sessions/{sid}").json()["notes"] == "正在分析边界条件"
 
 
 def test_examiner_creates_configured_exam_and_candidates_join():
-    created = client.post("/api/exams", json={
+    created = examiner_client.post("/api/exams", json={
         "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0,
     })
     assert created.status_code == 200
@@ -53,26 +74,32 @@ def test_examiner_creates_configured_exam_and_candidates_join():
     assert exam["duration_minutes"] == 45
     assert exam["ai_limit"] == 0
     assert len(exam["exam_code"]) == 6
+    preview = client.get(f"/api/exams/{exam['exam_code'].lower()}/preview")
+    assert preview.status_code == 200
+    assert preview.json()["task"]["role"] == "后端工程师"
+    assert preview.json()["pending_count"] == 1
+    assert "hidden_tests" not in preview.json()["task"]
     joined = client.post("/api/exams/join", json={
         "exam_code": exam["exam_code"].lower(), "candidate_name": "李同学",
     })
     assert joined.status_code == 200
     assert joined.json()["status"] == "active"
-    assert joined.json()["candidate_name"] == "李同学"
+    assert joined.json()["candidate_name"] == "测试考生"
     # 考试码可复用：第二位候选人加入同一场考试，得到独立 session（多人隔离）
     joined2 = client.post("/api/exams/join", json={
         "exam_code": exam["exam_code"], "candidate_name": "另一位",
     })
     assert joined2.status_code == 200
     assert joined2.json()["id"] != joined.json()["id"]
-    assert joined2.json()["candidate_name"] == "另一位"
+    assert joined2.json()["candidate_name"] == "测试考生"
     # ai_limit=0：候选人调用 AI 会被拒绝
     limited = client.post(f"/api/sessions/{joined.json()['id']}/agent", json={"prompt": "请提示一下"})
     assert limited.status_code == 429
 
 
 def test_create_exam_unknown_task_rejected():
-    assert client.post("/api/exams", json={"task_id": "no-such-task"}).status_code == 404
+    assert examiner_client.post("/api/exams", json={"task_id": "no-such-task"}).status_code == 404
+    assert client.get("/api/exams/NO-SUCH/preview").status_code == 404
 
 
 def test_syntax_check_never_executes_code():
@@ -193,7 +220,7 @@ def test_tasks_filter_by_role():
 
 def test_recommendation_strictly_filters_each_role():
     for role in ("前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"):
-        recs = client.get("/api/tasks/recommend", params={"role": role}).json()
+        recs = examiner_client.get("/api/tasks/recommend", params={"role": role}).json()
         assert recs
         assert all(r["task"]["role"] == role for r in recs)
         assert all(r["score"] >= 10 for r in recs)
@@ -206,3 +233,51 @@ def test_frontend_tasks_declare_node_isolation_runtime():
     assert all(t["runtime"] == "node" for t in tasks)
     assert all(t["image"] == "node:22-slim" for t in tasks)
     assert structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"
+
+
+def test_docker_queue_never_exceeds_four_concurrent_slots():
+    queue = DockerTestQueue(max_concurrent=4, max_queued=32, wait_timeout=5)
+    lock = threading.Lock()
+    barrier = threading.Barrier(12)
+    active = 0
+    peak = 0
+    completed = []
+
+    def worker(index):
+        nonlocal active, peak
+        barrier.wait()
+        queue.acquire(f"candidate-{index}")
+        try:
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.04)
+            with lock:
+                active -= 1
+                completed.append(index)
+        finally:
+            queue.release(f"candidate-{index}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert len(completed) == 12
+    assert peak == 4
+    assert queue.status("candidate-0")["active"] == 0
+    assert queue.status("candidate-0")["queued"] == 0
+
+
+def test_docker_queue_rejects_duplicate_session():
+    queue = DockerTestQueue(max_concurrent=4, max_queued=32, wait_timeout=1)
+    queue.acquire("same-session")
+    try:
+        try:
+            queue.acquire("same-session")
+            assert False, "duplicate session should be rejected"
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 409
+    finally:
+        queue.release("same-session")
