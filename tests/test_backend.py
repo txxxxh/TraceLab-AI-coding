@@ -7,7 +7,6 @@ import time
 TEMP_DIR = tempfile.TemporaryDirectory()
 os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
 os.environ["LLM_API_KEY"] = ""
-os.environ["EXAMINER_INVITE_CODE"] = "test-examiner-code"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from app import app, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
@@ -19,7 +18,6 @@ assert client.post("/api/auth/register", json={
 }).status_code == 200
 assert examiner_client.post("/api/auth/register", json={
     "username": "examiner", "display_name": "测试考官", "password": "secret88", "role": "examiner",
-    "examiner_invite_code": "test-examiner-code",
 }).status_code == 200
 client.headers["X-CSRF-Token"] = client.cookies.get("tracelab_csrf")
 examiner_client.headers["X-CSRF-Token"] = examiner_client.cookies.get("tracelab_csrf")
@@ -27,8 +25,6 @@ examiner_client.headers["X-CSRF-Token"] = examiner_client.cookies.get("tracelab_
 
 def test_auth_errors_and_role_isolation():
     guest = TestClient(app)
-    forbidden = guest.post("/api/auth/register", json={"username": "fake_examiner", "display_name": "冒充考官", "password": "secret88", "role": "examiner", "examiner_invite_code": "wrong"})
-    assert forbidden.status_code == 403
     assert guest.post("/api/auth/login", json={"username": "missing", "password": "secret88"}).json()["detail"] == "账号不存在，请先注册"
     wrong = guest.post("/api/auth/login", json={"username": "candidate", "password": "wrong-password"})
     assert wrong.status_code == 401

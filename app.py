@@ -469,7 +469,6 @@ class RegisterAccount(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     role: str = Field(pattern=r"^(candidate|examiner)$")
     locale: str = Field(default="zh-CN", pattern=r"^(zh-CN|en)$")
-    examiner_invite_code: str | None = Field(default=None, max_length=128)
 
 
 class LoginAccount(BaseModel):
@@ -514,12 +513,6 @@ def register(data: RegisterAccount, response: Response):
     display_name = data.display_name.strip()
     if not display_name:
         raise HTTPException(422, "请填写姓名")
-    if data.role == "examiner":
-        expected = os.getenv("EXAMINER_INVITE_CODE", "").strip()
-        if not expected:
-            raise HTTPException(403, "系统尚未配置考官注册码，请联系管理员")
-        if not data.examiner_invite_code or not hmac.compare_digest(data.examiner_invite_code, expected):
-            raise HTTPException(403, "考官注册码错误")
     salt, digest = password_digest(data.password)
     user_id = str(uuid.uuid4())
     with db() as conn:
