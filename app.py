@@ -51,13 +51,45 @@ def agent_mode():
 
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(ROOT / "data" / "exam.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+REPO_ROOT = DB_PATH.parent / "session_repos"
+REPO_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def load_app_secret():
+    configured = os.getenv("APP_SECRET", "").strip()
+    if configured:
+        return configured.encode()
+    secret_file = DB_PATH.parent / ".app_secret"
+    if not secret_file.exists():
+        secret_file.write_text(secrets.token_hex(32), encoding="utf-8")
+        secret_file.chmod(0o600)
+    return secret_file.read_text(encoding="utf-8").strip().encode()
+
+
+APP_SECRET = load_app_secret()
 
 app = FastAPI(title="TraceLab - AI Coding Exam MVP", version="0.2.0")
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+    response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") else "no-cache"
+    return response
+
 TEST_MAX_CONCURRENT = max(1, int(os.getenv("TEST_MAX_CONCURRENT", "4")))
 TEST_MAX_QUEUED = max(1, int(os.getenv("TEST_MAX_QUEUED", "32")))
 TEST_QUEUE_TIMEOUT = max(30, int(os.getenv("TEST_QUEUE_TIMEOUT", "180")))
+PYTHON_RUNNER_IMAGE = os.getenv("PYTHON_RUNNER_IMAGE", "tracelab-python-runner:3.12-v1")
 
 
 class DockerTestQueue:
@@ -180,17 +212,32 @@ def setup_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_creator ON sessions(created_by_user_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_auth_user ON auth_sessions(user_id)")
+        event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+        for name in ("prev_hash", "event_hash"):
+            if name not in event_columns:
+                conn.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
+        user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "locale" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN locale TEXT NOT NULL DEFAULT 'zh-CN'")
 
 
 setup_db()
 
 AUTH_COOKIE = "tracelab_auth"
+CSRF_COOKIE = "tracelab_csrf"
 AUTH_MAX_AGE = 7 * 24 * 60 * 60
+AUTH_SECURE_COOKIE = os.getenv("AUTH_SECURE_COOKIE", "0") == "1"
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_FAILURES = 5
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
+GIT_LOCK = threading.Lock()
 
 
 def public_user(row):
     return {"id": row["id"], "username": row["username"],
-            "display_name": row["display_name"], "role": row["role"]}
+            "display_name": row["display_name"], "role": row["role"],
+            "locale": row["locale"] if "locale" in row.keys() else "zh-CN"}
 
 
 def password_digest(password, salt_hex=None):
@@ -233,17 +280,101 @@ def authorize_session(request, sid, examiner_read=False):
 
 def create_login(conn, user_id, response):
     token = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(24)
     conn.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (now(),))
     conn.execute("INSERT INTO auth_sessions VALUES(?,?,?,?)",
                  (hashlib.sha256(token.encode()).hexdigest(), user_id, now(),
                   (datetime.now(timezone.utc) + timedelta(seconds=AUTH_MAX_AGE)).isoformat(timespec="seconds")))
     response.set_cookie(AUTH_COOKIE, token, max_age=AUTH_MAX_AGE, httponly=True,
-                        samesite="lax", secure=False)
+                        samesite="strict", secure=AUTH_SECURE_COOKIE, path="/")
+    response.set_cookie(CSRF_COOKIE, csrf_token, max_age=AUTH_MAX_AGE, httponly=False,
+                        samesite="strict", secure=AUTH_SECURE_COOKIE, path="/")
+
+
+@app.middleware("http")
+async def csrf_protection(request: Request, call_next):
+    if (request.url.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.url.path not in {"/api/auth/login", "/api/auth/register"}
+            and request.cookies.get(AUTH_COOKIE)):
+        cookie_token = request.cookies.get(CSRF_COOKIE, "")
+        header_token = request.headers.get("X-CSRF-Token", "")
+        if not cookie_token or not hmac.compare_digest(cookie_token, header_token):
+            return Response(content=json.dumps({"detail": "请求安全校验失败，请刷新页面后重试"}, ensure_ascii=False),
+                            status_code=403, media_type="application/json")
+    return await call_next(request)
 
 
 def event(conn, sid, kind, detail):
-    conn.execute("INSERT INTO events (session_id,at,type,detail) VALUES(?,?,?,?)",
-                 (sid, now(), kind, json.dumps(detail, ensure_ascii=False)))
+    at = now()
+    encoded = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    previous = conn.execute("SELECT event_hash FROM events WHERE session_id=? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    prev_hash = (previous["event_hash"] if previous and previous["event_hash"] else "")
+    payload = f"{sid}\n{at}\n{kind}\n{encoded}\n{prev_hash}".encode()
+    event_hash = hmac.new(APP_SECRET, payload, hashlib.sha256).hexdigest()
+    conn.execute("INSERT INTO events (session_id,at,type,detail,prev_hash,event_hash) VALUES(?,?,?,?,?,?)",
+                 (sid, at, kind, encoded, prev_hash, event_hash))
+
+
+def verify_event_chain(sid):
+    with db() as conn:
+        rows = conn.execute("SELECT at,type,detail,prev_hash,event_hash FROM events WHERE session_id=? ORDER BY id", (sid,)).fetchall()
+    previous = ""
+    for row in rows:
+        payload = f"{sid}\n{row['at']}\n{row['type']}\n{row['detail']}\n{previous}".encode()
+        expected = hmac.new(APP_SECRET, payload, hashlib.sha256).hexdigest()
+        if row["prev_hash"] != previous or not row["event_hash"] or not hmac.compare_digest(row["event_hash"], expected):
+            return False
+        previous = row["event_hash"]
+    return True
+
+
+def repo_path(sid):
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        raise HTTPException(400, "无效会话编号")
+    return REPO_ROOT / sid
+
+
+def git_run(sid, *args, check=True):
+    result = subprocess.run(["git", *args], cwd=repo_path(sid), capture_output=True,
+                            text=True, timeout=10, check=False,
+                            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+    if check and result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Git operation failed")
+    return result.stdout
+
+
+def init_session_repo(sid, files):
+    root = repo_path(sid).resolve()
+    with GIT_LOCK:
+        root.mkdir(parents=True, exist_ok=True)
+        if not (root / ".git").exists():
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True, timeout=10)
+            git_run(sid, "config", "user.name", "TraceLab")
+            git_run(sid, "config", "user.email", "audit@tracelab.local")
+        for path, content in files.items():
+            target = root / path
+            if root not in target.resolve().parents:
+                raise RuntimeError("Unsafe repository path")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        git_run(sid, "add", "--all")
+        if git_run(sid, "status", "--porcelain").strip():
+            git_run(sid, "commit", "-q", "-m", "考试开始：保存初始代码")
+
+
+def commit_session_file(sid, path, content):
+    root = repo_path(sid).resolve()
+    with GIT_LOCK:
+        if not (root / ".git").exists():
+            return
+        target = root / path
+        if root not in target.resolve().parents:
+            raise RuntimeError("Unsafe repository path")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        git_run(sid, "add", "--", path)
+        if git_run(sid, "status", "--porcelain", "--", path).strip():
+            git_run(sid, "commit", "-q", "-m", f"自动保存：{path}")
 
 
 def row_or_404(sid):
@@ -278,6 +409,14 @@ def session_view(sid):
                                  fromfile=f"original/{entry_file}", tofile=f"current/{entry_file}", lineterm="")
     events = timeline(sid)
     ai_used = sum(1 for item in events if item["type"] == "agent_prompt")
+    submission = json.loads(r["submission"]) if r["submission"] else None
+    submission_integrity = True
+    if submission:
+        signature = submission.pop("integrity_signature", None)
+        signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        expected = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
+        submission_integrity = bool(signature and hmac.compare_digest(signature, expected))
+        submission["integrity_signature"] = signature
     return {
         "id": sid, "candidate_name": r["candidate_name"], "task": public_task(task),
         "exam_code": r["exam_code"], "status": r["status"], "created_at": r["created_at"],
@@ -285,11 +424,14 @@ def session_view(sid):
         "duration_minutes": r["duration_minutes"], "ai_limit": r["ai_limit"], "ai_used": ai_used,
         "files": files, "notes": r["notes"],
         "last_result": json.loads(r["last_result"]) if r["last_result"] else None,
-        "submission": json.loads(r["submission"]) if r["submission"] else None,
+        "submission": submission,
         "diff": "\n".join(edits), "events": events,
         "agent_mode": agent_mode(),
         "agent_model": llm_settings()["model"] if agent_mode() == "live" else None,
         "docker_available": bool(shutil.which("docker")),
+        "audit_integrity": verify_event_chain(sid),
+        "submission_integrity": submission_integrity,
+        "repository_available": (repo_path(sid) / ".git").exists(),
     }
 
 
@@ -326,11 +468,36 @@ class RegisterAccount(BaseModel):
     display_name: str = Field(min_length=1, max_length=60)
     password: str = Field(min_length=6, max_length=128)
     role: str = Field(pattern=r"^(candidate|examiner)$")
+    locale: str = Field(default="zh-CN", pattern=r"^(zh-CN|en)$")
+    examiner_invite_code: str | None = Field(default=None, max_length=128)
 
 
 class LoginAccount(BaseModel):
     username: str = Field(min_length=1, max_length=32)
     password: str = Field(min_length=1, max_length=128)
+
+
+class LocaleUpdate(BaseModel):
+    locale: str = Field(pattern=r"^(zh-CN|en)$")
+
+
+def login_key(request, username):
+    host = request.client.host if request.client else "unknown"
+    return f"{host}:{username.strip().lower()}"
+
+
+def check_login_rate(key):
+    cutoff = time.monotonic() - LOGIN_WINDOW_SECONDS
+    with LOGIN_FAILURES_LOCK:
+        attempts = [stamp for stamp in LOGIN_FAILURES.get(key, []) if stamp > cutoff]
+        LOGIN_FAILURES[key] = attempts
+        if len(attempts) >= LOGIN_MAX_FAILURES:
+            raise HTTPException(429, "登录失败次数过多，请五分钟后再试")
+
+
+def record_login_failure(key):
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.setdefault(key, []).append(time.monotonic())
 
 
 @app.get("/login")
@@ -347,29 +514,44 @@ def register(data: RegisterAccount, response: Response):
     display_name = data.display_name.strip()
     if not display_name:
         raise HTTPException(422, "请填写姓名")
+    if data.role == "examiner":
+        expected = os.getenv("EXAMINER_INVITE_CODE", "").strip()
+        if not expected:
+            raise HTTPException(403, "系统尚未配置考官注册码，请联系管理员")
+        if not data.examiner_invite_code or not hmac.compare_digest(data.examiner_invite_code, expected):
+            raise HTTPException(403, "考官注册码错误")
     salt, digest = password_digest(data.password)
     user_id = str(uuid.uuid4())
     with db() as conn:
         if conn.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
             raise HTTPException(409, "用户名已注册，请直接登录")
-        conn.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?)",
-                     (user_id, username, display_name, digest, salt, data.role, now()))
+        conn.execute("""INSERT INTO users
+            (id,username,display_name,password_hash,password_salt,role,created_at,locale)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (user_id, username, display_name, digest, salt, data.role, now(), data.locale))
         create_login(conn, user_id, response)
     return {"id": user_id, "username": username, "display_name": display_name,
-            "role": data.role, "redirect": "/examiner" if data.role == "examiner" else "/"}
+            "role": data.role, "locale": data.locale,
+            "redirect": "/examiner" if data.role == "examiner" else "/"}
 
 
 @app.post("/api/auth/login")
-def login(data: LoginAccount, response: Response):
+def login(data: LoginAccount, response: Response, request: Request):
+    key = login_key(request, data.username)
+    check_login_rate(key)
     with db() as conn:
         user = conn.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE",
                             (data.username.strip(),)).fetchone()
         if not user:
+            record_login_failure(key)
             raise HTTPException(404, "账号不存在，请先注册")
         _, digest = password_digest(data.password, user["password_salt"])
         if not hmac.compare_digest(digest, user["password_hash"]):
+            record_login_failure(key)
             raise HTTPException(401, "用户名或密码错误")
         create_login(conn, user["id"], response)
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.pop(key, None)
     result = public_user(user)
     result["redirect"] = "/examiner" if user["role"] == "examiner" else "/"
     return result
@@ -383,12 +565,21 @@ def logout(request: Request, response: Response):
             conn.execute("DELETE FROM auth_sessions WHERE token_hash=?",
                          (hashlib.sha256(token.encode()).hexdigest(),))
     response.delete_cookie(AUTH_COOKIE)
+    response.delete_cookie(CSRF_COOKIE)
     return {"ok": True}
 
 
 @app.get("/api/auth/me")
 def me(request: Request):
     return public_user(current_user(request))
+
+
+@app.put("/api/auth/locale")
+def update_locale(data: LocaleUpdate, request: Request):
+    user = current_user(request)
+    with db() as conn:
+        conn.execute("UPDATE users SET locale=? WHERE id=?", (data.locale, user["id"]))
+    return {"ok": True, "locale": data.locale}
 
 
 @app.get("/")
@@ -497,7 +688,7 @@ def my_exams(request: Request):
 
 def new_exam_code(conn):
     for _ in range(10):
-        code = uuid.uuid4().hex[:6].upper()
+        code = secrets.token_hex(4).upper()
         if not conn.execute("SELECT 1 FROM sessions WHERE exam_code=?", (code,)).fetchone():
             return code
     raise HTTPException(500, "无法生成考试码，请重试")
@@ -563,6 +754,7 @@ def join_exam(data: JoinExam, request: Request):
              user["id"], r["created_by_user_id"]))
         event(conn, sid, "exam_started", {"title": get_task(r["task_id"])["title"], "candidate_name": name,
                                            "exam_template_id": r["id"]})
+    init_session_repo(sid, json.loads(r["files"]))
     return session_view(sid)
 
 
@@ -580,6 +772,7 @@ def create_session(request: Request, data: CreateSession | None = None):
             (sid, task["id"], now(), "active", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
              candidate_name, task["duration_minutes"], 10, now(), user["id"]))
         event(conn, sid, "exam_started", {"title": task["title"], "candidate_name": candidate_name})
+    init_session_repo(sid, task["starter"])
     return session_view(sid)
 
 
@@ -587,6 +780,32 @@ def create_session(request: Request, data: CreateSession | None = None):
 def read_session(sid: str, request: Request):
     authorize_session(request, sid, examiner_read=True)
     return session_view(sid)
+
+
+@app.get("/api/sessions/{sid}/versions")
+def code_versions(sid: str, request: Request):
+    authorize_session(request, sid, examiner_read=True)
+    root = repo_path(sid)
+    if not (root / ".git").exists():
+        return []
+    output = git_run(sid, "log", "--format=%H%x1f%h%x1f%cI%x1f%s", "--all")
+    return [{"commit": parts[0], "short": parts[1], "at": parts[2], "message": parts[3]}
+            for line in output.splitlines() if len(parts := line.split("\x1f", 3)) == 4]
+
+
+@app.get("/api/sessions/{sid}/versions/{commit_id}")
+def code_version(sid: str, commit_id: str, path: str, request: Request):
+    r, _ = authorize_session(request, sid, examiner_read=True)
+    task = get_task(r["task_id"])
+    if path not in task["editable"] or not re.fullmatch(r"[0-9a-f]{7,40}", commit_id):
+        raise HTTPException(400, "无效的代码版本或文件")
+    root = repo_path(sid)
+    if not (root / ".git").exists():
+        raise HTTPException(404, "该考试没有代码版本记录")
+    result = git_run(sid, "show", f"{commit_id}:{path}", check=False)
+    if not result:
+        raise HTTPException(404, "代码版本不存在")
+    return {"commit": commit_id, "path": path, "content": result}
 
 
 @app.put("/api/sessions/{sid}/file")
@@ -607,6 +826,7 @@ def save_file(sid: str, data: SaveFile, request: Request):
             conn.execute("UPDATE sessions SET files=? WHERE id=?", (json.dumps(files, ensure_ascii=False), sid))
             event(conn, sid, "code_edited", {"path": data.path, "added": added,
                                              "removed": removed, "diff": "\n".join(diff)[:6000]})
+        commit_session_file(sid, data.path, data.content)
     return {"ok": True}
 
 
@@ -772,7 +992,7 @@ def isolated_tests(task, files):
         hidden.parent.mkdir(parents=True, exist_ok=True)
         hidden.write_text(task["hidden_tests"], encoding="utf-8")
         # IMPORTANT: no host subprocess of candidate code. Container requires local Docker daemon.
-        image = task.get("image", "python:3.12-slim")
+        image = task.get("image", PYTHON_RUNNER_IMAGE if runtime == "python" else "node:22-slim")
         test_command = task.get("test_command", ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"])
         cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -806,7 +1026,9 @@ def isolated_tests(task, files):
             if p.returncode != 0 and not fail_match and total is not None:
                 passed = 0
         if total is None:
-            return {"status": "runner_error", "summary": f"Docker 启动失败或测试无法执行，请先拉取 {image} 镜像。", "passed": None, "total": None, "output": output}
+            hint = ("请先运行 ./start.sh 构建评测镜像。" if runtime == "python"
+                    else f"请先拉取 {image} 镜像。")
+            return {"status": "runner_error", "summary": f"Docker 启动失败或测试无法执行，{hint}", "passed": None, "total": None, "output": output}
         return {"status": "passed" if p.returncode == 0 else "failed",
                 "summary": f"{passed}/{total} 项测试通过 · {time.monotonic()-start:.1f}s",
                 "passed": passed, "total": total, "output": output}
@@ -873,6 +1095,8 @@ def submit(sid: str, request: Request):
     result = json.loads(r["last_result"]) if r["last_result"] else None
     score = score_session(events, result, r["notes"])
     submission = {"at": now(), "score": score}
+    signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
     with db() as conn:
         conn.execute("UPDATE sessions SET status=?,submission=? WHERE id=?",
                      ("submitted", json.dumps(submission, ensure_ascii=False), sid))

@@ -7,9 +7,10 @@ import time
 TEMP_DIR = tempfile.TemporaryDirectory()
 os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
 os.environ["LLM_API_KEY"] = ""
+os.environ["EXAMINER_INVITE_CODE"] = "test-examiner-code"
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app, isolated_tests, structural_check, score_session, DockerTestQueue  # noqa: E402
+from app import app, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
 
 client = TestClient(app)
 examiner_client = TestClient(app)
@@ -18,11 +19,16 @@ assert client.post("/api/auth/register", json={
 }).status_code == 200
 assert examiner_client.post("/api/auth/register", json={
     "username": "examiner", "display_name": "测试考官", "password": "secret88", "role": "examiner",
+    "examiner_invite_code": "test-examiner-code",
 }).status_code == 200
+client.headers["X-CSRF-Token"] = client.cookies.get("tracelab_csrf")
+examiner_client.headers["X-CSRF-Token"] = examiner_client.cookies.get("tracelab_csrf")
 
 
 def test_auth_errors_and_role_isolation():
     guest = TestClient(app)
+    forbidden = guest.post("/api/auth/register", json={"username": "fake_examiner", "display_name": "冒充考官", "password": "secret88", "role": "examiner", "examiner_invite_code": "wrong"})
+    assert forbidden.status_code == 403
     assert guest.post("/api/auth/login", json={"username": "missing", "password": "secret88"}).json()["detail"] == "账号不存在，请先注册"
     wrong = guest.post("/api/auth/login", json={"username": "candidate", "password": "wrong-password"})
     assert wrong.status_code == 401
@@ -30,6 +36,14 @@ def test_auth_errors_and_role_isolation():
     assert client.get("/examiner", follow_redirects=False).headers["location"] == "/"
     assert client.get("/api/sessions").status_code == 403
     assert examiner_client.post("/api/sessions").status_code == 403
+
+
+def test_csrf_rejects_authenticated_mutation_without_token():
+    unsafe = TestClient(app)
+    assert unsafe.post("/api/auth/login", json={"username": "candidate", "password": "secret88"}).status_code == 200
+    response = unsafe.put("/api/auth/locale", json={"locale": "en"})
+    assert response.status_code == 403
+    assert "安全校验" in response.json()["detail"]
 
 
 def test_lifecycle_and_events():
@@ -45,6 +59,8 @@ def test_lifecycle_and_events():
     assert test_result["status"] in ("structural", "failed", "passed", "runner_error")
     submitted = client.post(f"/api/sessions/{sid}/submit").json()
     assert submitted["status"] == "submitted"
+    assert submitted["audit_integrity"] is True
+    assert submitted["submission_integrity"] is True
     assert submitted["submission"]["score"]["quality"] is None
     assert len(submitted["events"]) >= 6
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "x"}).status_code == 409
@@ -64,6 +80,21 @@ def test_examiner_lists_named_sessions_and_reads_live_state():
     assert examiner_client.get(f"/api/sessions/{sid}").json()["notes"] == "正在分析边界条件"
 
 
+def test_session_git_history_keeps_previous_code_versions():
+    created = client.post("/api/sessions").json()
+    sid = created["id"]
+    path = created["task"]["editable"][0]
+    original = created["files"][path]
+    changed = original + "\n# history marker\n"
+    assert client.put(f"/api/sessions/{sid}/file", json={"path": path, "content": changed}).status_code == 200
+    versions = client.get(f"/api/sessions/{sid}/versions").json()
+    assert len(versions) == 2
+    previous = client.get(f"/api/sessions/{sid}/versions/{versions[-1]['commit']}", params={"path": path})
+    assert previous.status_code == 200
+    assert previous.json()["content"] == original
+    assert examiner_client.get(f"/api/sessions/{sid}/versions").status_code == 200
+
+
 def test_examiner_creates_configured_exam_and_candidates_join():
     created = examiner_client.post("/api/exams", json={
         "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0,
@@ -73,7 +104,7 @@ def test_examiner_creates_configured_exam_and_candidates_join():
     assert exam["status"] == "waiting"
     assert exam["duration_minutes"] == 45
     assert exam["ai_limit"] == 0
-    assert len(exam["exam_code"]) == 6
+    assert len(exam["exam_code"]) == 8
     preview = client.get(f"/api/exams/{exam['exam_code'].lower()}/preview")
     assert preview.status_code == 200
     assert preview.json()["task"]["role"] == "后端工程师"
@@ -233,6 +264,15 @@ def test_frontend_tasks_declare_node_isolation_runtime():
     assert all(t["runtime"] == "node" for t in tasks)
     assert all(t["image"] == "node:22-slim" for t in tasks)
     assert structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"
+
+
+def test_python_runner_preinstalls_numpy():
+    runner = Path(__file__).parents[1] / "runners" / "python"
+    content = (runner / "Dockerfile").read_text(encoding="utf-8")
+    dependencies = (runner / "requirements.txt").read_text(encoding="utf-8")
+    assert PYTHON_RUNNER_IMAGE == "tracelab-python-runner:3.12-v1"
+    assert "runner-requirements.txt" in content
+    assert "numpy==" in dependencies
 
 
 def test_docker_queue_never_exceeds_four_concurrent_slots():

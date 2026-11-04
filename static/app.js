@@ -15,8 +15,9 @@ let testQueueMonitorToken = 0;
 let authUser = null;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
 async function api(path, options={}) {
-  const resp = await fetch(API+path, {...options, headers:{'Content-Type':'application/json',...(options.headers||{})}});
+  const resp = await fetch(API+path, {...options, headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),...(options.headers||{})}});
   let body;
   try { body = await resp.json(); } catch(e) { body = {}; }
   if (resp.status===401){location.href='/login';throw new Error('请先登录');}
@@ -245,6 +246,8 @@ function setup(){
   $('runTestsBtn').addEventListener('click',runTests);
   $('closeConsole').addEventListener('click',()=>$('testConsole').classList.add('hidden'));
   $('viewDiffBtn').addEventListener('click',async()=>{await flushAll();await refresh();$('testConsole').classList.remove('hidden');$('testSummary').textContent='当前代码 Diff';$('testOutput').textContent=session.diff||'尚未修改代码';});
+  $('viewVersionsBtn').addEventListener('click',async()=>{await flushAll();await showVersions();});
+  $('closeVersions').addEventListener('click',()=>$('versionsOverlay').classList.add('hidden'));
   $('agentPrompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendPrompt();}});
   $('sendPrompt').addEventListener('click',sendPrompt);
   $('checkLLM').addEventListener('click',async()=>{
@@ -278,6 +281,7 @@ function setup(){
 }
 async function boot(){
   setup();authUser=await api('/auth/me');
+  await window.TraceI18n?.setLocale(authUser.locale,false);
   $('currentUserName').textContent=authUser.display_name;$('currentUsername').textContent='@'+authUser.username;
   $('accountName').textContent=authUser.display_name;$('accountUsername').textContent='@'+authUser.username;$('accountAvatar').textContent=authUser.display_name.slice(0,1);
   const sid=localStorage.getItem('tracelabSession');
@@ -292,5 +296,9 @@ async function boot(){
 async function showHistory(){
   $('historyOverlay').classList.remove('hidden');$('historyList').innerHTML='<p class="history-empty">正在加载…</p>';
   try{const rows=await api('/my/exams');$('historyList').innerHTML=rows.length?rows.map(r=>`<div class="history-row"><div><strong>${escapeHTML(r.task_title)}</strong><span>${escapeHTML(r.task_role)} · 考试码 ${escapeHTML(r.exam_code||'—')}</span></div><div><b class="history-status ${r.status}">${r.status==='submitted'?'已提交':r.status==='active'?'进行中':'待开始'}</b><time>${new Date(r.started_at||r.created_at).toLocaleString('zh-CN')}</time></div></div>`).join(''):'<p class="history-empty">尚未参加过考试</p>';}catch(e){$('historyList').innerHTML=`<p class="history-empty">${escapeHTML(e.message)}</p>`;}
+}
+async function showVersions(){
+  if(!session)return;$('versionsOverlay').classList.remove('hidden');$('versionList').innerHTML='<div class="version-empty">正在加载…</div>';$('versionCode').textContent='选择一个版本查看代码';
+  try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(currentFile)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
 }
 boot();

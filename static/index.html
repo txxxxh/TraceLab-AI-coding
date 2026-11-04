@@ -12,7 +12,7 @@
 </head>
 <body>
   <section class="entry-screen" id="welcomeOverlay">
-    <header class="entry-header"><div class="entry-brand"><span>T</span> TraceLab</div><div class="entry-account"><span><b id="currentUserName">—</b><small id="currentUsername">候选人端</small></span><button id="showHistory">考试记录</button><button id="logoutBtn">退出</button></div></header>
+    <header class="entry-header"><div class="entry-brand"><span>T</span> TraceLab</div><div class="entry-account"><select class="locale-select" data-locale-select aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option></select><span><b id="currentUserName">—</b><small id="currentUsername">候选人端</small></span><button id="showHistory">考试记录</button><button id="logoutBtn">退出</button></div></header>
     <main class="entry-main">
       <div class="entry-card" id="joinCard">
         <p class="section-kicker">编程考试</p><h1>进入考试</h1><p class="entry-copy">确认当前登录身份，并填写考官提供的考试码。</p>
@@ -51,7 +51,7 @@
       <main class="editor-pane">
         <div class="editor-tabs"><div class="editor-tab active"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">—</span><i id="readOnlyFlag">可编辑</i></div><span id="saveState">已保存</span></div>
         <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
-        <div class="editor-toolbar"><button id="runTestsBtn" class="primary-btn">运行测试</button><button id="viewDiffBtn">查看 Diff</button><span id="testMiniState">尚未执行测试</span></div>
+        <div class="editor-toolbar"><button id="runTestsBtn" class="primary-btn">运行测试</button><button id="viewDiffBtn">查看 Diff</button><button id="viewVersionsBtn">代码历史</button><span id="testMiniState">尚未执行测试</span></div>
         <div id="testConsole" class="test-console hidden"><div class="terminal-top"><span>测试输出</span><button id="closeConsole">关闭</button></div><div id="testSummary" class="terminal-summary">等待运行...</div><pre id="testOutput"></pre></div>
         <div class="notes-panel"><div><strong>分析记录</strong><span id="noteCount">0 字</span></div><textarea id="analysisNotes" rows="3" placeholder="记录你的分析、实验和验证结果"></textarea></div>
         <div class="statusbar"><span id="editorFoot">UTF-8 · 自动保存</span><span id="modeIndicator">AI</span></div>
@@ -69,7 +69,8 @@
   <div class="dialog-overlay hidden" id="taskOverlay"><div class="task-dialog"><div><span id="taskRole">—</span><button id="closeTask">关闭</button></div><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><div id="taskRequirements" class="task-requirements"></div></div></div>
   <div class="dialog-overlay hidden" id="confirmOverlay"><div class="confirm-dialog"><h3 id="confirmTitle">确认提交考试？</h3><p id="confirmMessage">提交后不可继续修改代码。</p><div><button class="secondary-btn" id="cancelConfirm">取消</button><button class="primary-btn" id="acceptConfirm">确认</button></div></div></div>
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
+  <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><button id="closeVersions">关闭</button></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/app.js?v=20261104-5"></script>
+  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/app.js?v=20261105-1"></script>
 </body>
 </html>
