@@ -440,8 +440,13 @@ async def ask_agent(sid: str, data: AgentPrompt):
             "usage": usage}
 
 
-def structural_check(code, entry_function):
+def structural_check(code, entry_function, runtime="python"):
     """Syntax-only check; never executes untrusted candidate code."""
+    if runtime == "node":
+        pattern = rf"\b(?:function|class)\s+{re.escape(entry_function)}\b"
+        if not re.search(pattern, code):
+            return {"status": "structural", "summary": f"结构校验：找不到 {entry_function} 函数/类。未执行测试。", "passed": None, "total": None, "output": ""}
+        return {"status": "structural", "summary": "入口函数检查通过。但 Docker 不可用，未实际运行任何测试。", "passed": None, "total": None, "output": ""}
     try:
         tree = ast.parse(code)
     except SyntaxError as ex:
@@ -456,7 +461,8 @@ def isolated_tests(task, files):
     entry_file = task["entry"]["file"]
     entry_function = task["entry"]["function"]
     code = files.get(entry_file, "")
-    check = structural_check(code, entry_function)
+    runtime = task.get("runtime", "python")
+    check = structural_check(code, entry_function, runtime)
     if check["status"] == "syntax_error":
         return check
     if not shutil.which("docker"):
@@ -464,8 +470,9 @@ def isolated_tests(task, files):
     with tempfile.TemporaryDirectory(prefix="tracelab-run-") as folder:
         work = Path(folder)
         work.chmod(0o755)  # unprivileged uid needs traversal permission
-        (work / "app").mkdir(parents=True, exist_ok=True)
-        (work / "app" / "__init__.py").write_text("", encoding="utf-8")
+        if runtime == "python":
+            (work / "app").mkdir(parents=True, exist_ok=True)
+            (work / "app" / "__init__.py").write_text("", encoding="utf-8")
         # 1) 按 starter 的相对路径写所有初始文件（含公开测试）
         for path, content in task["starter"].items():
             target = work / path
@@ -475,15 +482,19 @@ def isolated_tests(task, files):
         for path in task["editable"]:
             (work / path).write_text(files.get(path, ""), encoding="utf-8")
         # 3) 写隐藏测试（绝不暴露给考生）
-        (work / "tests" / "test_hidden.py").write_text(task["hidden_tests"], encoding="utf-8")
+        hidden = work / task.get("hidden_test_path", "tests/test_hidden.py")
+        hidden.parent.mkdir(parents=True, exist_ok=True)
+        hidden.write_text(task["hidden_tests"], encoding="utf-8")
         # IMPORTANT: no host subprocess of candidate code. Container requires local Docker daemon.
+        image = task.get("image", "python:3.12-slim")
+        test_command = task.get("test_command", ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"])
         cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
                "--user=65534:65534", "--tmpfs=/tmp:rw,nosuid,noexec,size=16m",
                "--mount", f"type=bind,src={work},dst=/workspace,readonly",
                "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
-               "python:3.12-slim", "python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+               image, *test_command]
         start = time.monotonic()
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=18, check=False)
@@ -493,17 +504,23 @@ def isolated_tests(task, files):
             return check
         output = (p.stdout + "\n" + p.stderr)[-9000:]
         # Match unittest summary, where failure and error are not part of OK.
-        matches = re.search(r"Ran (\d+) tests? in", output)
-        total = int(matches.group(1)) if matches else None
-        fail_match = re.search(r"FAILED \((.*?)\)", output)
-        failures = 0
-        if fail_match:
-            failures = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", fail_match.group(1)))
-        passed = max(0, total - failures) if total is not None else None
-        if p.returncode != 0 and not fail_match and total is not None:
-            passed = 0
+        if runtime == "node":
+            total_match = re.search(r"# tests (\d+)", output)
+            pass_match = re.search(r"# pass (\d+)", output)
+            total = int(total_match.group(1)) if total_match else None
+            passed = int(pass_match.group(1)) if pass_match else None
+        else:
+            matches = re.search(r"Ran (\d+) tests? in", output)
+            total = int(matches.group(1)) if matches else None
+            fail_match = re.search(r"FAILED \((.*?)\)", output)
+            failures = 0
+            if fail_match:
+                failures = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", fail_match.group(1)))
+            passed = max(0, total - failures) if total is not None else None
+            if p.returncode != 0 and not fail_match and total is not None:
+                passed = 0
         if total is None:
-            return {"status": "runner_error", "summary": "Docker 启动失败或测试无法执行，请先拉取 python:3.12-slim 镜像。", "passed": None, "total": None, "output": output}
+            return {"status": "runner_error", "summary": f"Docker 启动失败或测试无法执行，请先拉取 {image} 镜像。", "passed": None, "total": None, "output": output}
         return {"status": "passed" if p.returncode == 0 else "failed",
                 "summary": f"{passed}/{total} 项测试通过 · {time.monotonic()-start:.1f}s",
                 "passed": passed, "total": total, "output": output}

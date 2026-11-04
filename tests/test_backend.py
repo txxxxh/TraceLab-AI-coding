@@ -176,7 +176,8 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
 
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) >= 6
+    assert len(tasks) == 9
+    assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
@@ -190,10 +191,18 @@ def test_tasks_filter_by_role():
     assert all(t["role"] == "后端工程师" for t in backend)
 
 
-def test_recommend_algorithm_role_ranks_algorithm_first():
-    recs = client.get("/api/tasks/recommend", params={"role": "算法工程师"}).json()
-    assert recs
-    assert recs[0]["task"]["type"] == "algorithm"
-    assert recs[0]["score"] >= recs[-1]["score"]
-    for r in recs:
-        assert "hidden_tests" not in r["task"]
+def test_recommendation_strictly_filters_each_role():
+    for role in ("前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"):
+        recs = client.get("/api/tasks/recommend", params={"role": role}).json()
+        assert recs
+        assert all(r["task"]["role"] == role for r in recs)
+        assert all(r["score"] >= 10 for r in recs)
+        assert all("hidden_tests" not in r["task"] for r in recs)
+
+
+def test_frontend_tasks_declare_node_isolation_runtime():
+    tasks = client.get("/api/tasks", params={"role": "前端工程师"}).json()
+    assert len(tasks) == 2
+    assert all(t["runtime"] == "node" for t in tasks)
+    assert all(t["image"] == "node:22-slim" for t in tasks)
+    assert structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"

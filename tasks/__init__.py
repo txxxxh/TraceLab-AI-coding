@@ -14,9 +14,10 @@ from fastapi import HTTPException
 
 # 岗位 → 题型偏好权重（用于纯规则推荐；值越大越优先）
 ROLE_TYPE_PREF = {
+    "前端工程师": {"feature": 3, "bug-fix": 2, "algorithm": 1},
     "后端工程师": {"bug-fix": 3, "feature": 2, "algorithm": 1},
-    "算法工程师": {"algorithm": 3, "feature": 1, "bug-fix": 1},
-    "数据工程师": {"feature": 3, "bug-fix": 1, "algorithm": 1},
+    "LLM 工程师": {"feature": 3, "bug-fix": 2, "algorithm": 1},
+    "Research Scientist": {"algorithm": 3, "feature": 2, "bug-fix": 1},
 }
 
 _TASKS = []
@@ -50,9 +51,11 @@ def recommend_tasks(role):
     pref = ROLE_TYPE_PREF.get(role, {})
     scored = []
     for t in TASKS:
-        score = 10 if t["role"] == role else 0
+        if t["role"] != role:
+            continue
+        score = 10
         score += pref.get(t["type"], 0)
-        reason = "岗位匹配" if t["role"] == role else "题型适配"
+        reason = "岗位匹配"
         scored.append((score, reason, t))
     scored.sort(key=lambda x: (-x[0], x[2]["id"]))
     return [{"task": public_task(t), "score": s, "reason": r} for s, r, t in scored]
