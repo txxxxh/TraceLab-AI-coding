@@ -35,7 +35,8 @@ with psycopg.connect(target_url) as target:
         updates = ",".join(f"{name}=EXCLUDED.{name}" for name in columns if name not in ("id", "token_hash", "session_id"))
         key = "token_hash" if table == "auth_sessions" else "session_id" if table == "test_jobs" else "id"
         query = f"INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT ({key}) DO UPDATE SET {updates}"
-        target.executemany(query, [tuple(row[name] for name in columns) for row in rows])
+        with target.cursor() as cursor:
+            cursor.executemany(query, [tuple(row[name] for name in columns) for row in rows])
         print(f"{table}: {len(rows)} rows")
     target.execute("""SELECT setval(pg_get_serial_sequence('events','id'),
         COALESCE((SELECT MAX(id) FROM events), 1), (SELECT COUNT(*) > 0 FROM events))""")
