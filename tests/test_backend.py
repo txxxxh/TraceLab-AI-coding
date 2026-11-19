@@ -9,7 +9,7 @@ os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
 os.environ["LLM_API_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
+from app import app, db, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
 
 client = TestClient(app)
 examiner_client = TestClient(app)
@@ -93,7 +93,7 @@ def test_session_git_history_keeps_previous_code_versions():
 
 def test_examiner_creates_configured_exam_and_candidates_join():
     created = examiner_client.post("/api/exams", json={
-        "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0,
+        "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0, "max_attempts": 2,
     })
     assert created.status_code == 200
     exam = created.json()
@@ -127,6 +127,43 @@ def test_examiner_creates_configured_exam_and_candidates_join():
 def test_create_exam_unknown_task_rejected():
     assert examiner_client.post("/api/exams", json={"task_id": "no-such-task"}).status_code == 404
     assert client.get("/api/exams/NO-SUCH/preview").status_code == 404
+
+
+def test_p0_attempt_limit_assignment_controls_and_server_auto_submit():
+    assigned = examiner_client.post("/api/exams", json={
+        "task_id": "backend-decimal-fix", "candidate_user_ids": [client.get('/api/auth/me').json()['id']],
+        "duration_minutes": 30, "max_attempts": 1,
+    }).json()
+    joined = client.post("/api/exams/join", json={"exam_code": assigned["exam_code"]})
+    assert joined.status_code == 200
+    assert client.post("/api/exams/join", json={"exam_code": assigned["exam_code"]}).status_code == 409
+    sid = joined.json()["id"]
+    paused = examiner_client.post(f"/api/exams/{sid}/control", json={"action": "pause"})
+    assert paused.status_code == 200 and paused.json()["status"] == "paused"
+    assert client.put(f"/api/sessions/{sid}/notes", json={"text": "paused"}).status_code == 409
+    resumed = examiner_client.post(f"/api/exams/{sid}/control", json={"action": "resume"})
+    assert resumed.status_code == 200 and resumed.json()["status"] == "active"
+    with db() as conn:
+        conn.execute("UPDATE sessions SET deadline_at='2000-01-01T00:00:00+00:00' WHERE id=?", (sid,))
+    expired = client.get(f"/api/sessions/{sid}").json()
+    assert expired["status"] == "submitted"
+    assert expired["auto_submitted"] is True
+    assert expired["submission"]["reason"] == "time_expired"
+
+
+def test_p0_optimistic_revision_and_backup():
+    session = client.post("/api/sessions").json()
+    path = session["task"]["editable"][0]
+    first = client.put(f"/api/sessions/{session['id']}/file", json={
+        "path": path, "content": session["files"][path] + "\n# revision one", "revision": 0,
+    })
+    assert first.status_code == 200 and first.json()["revision"] == 1
+    conflict = client.put(f"/api/sessions/{session['id']}/file", json={
+        "path": path, "content": "stale", "revision": 0,
+    })
+    assert conflict.status_code == 409
+    backup = examiner_client.post("/api/admin/backup")
+    assert backup.status_code == 200 and backup.json()["bytes"] > 0
 
 
 def test_syntax_check_never_executes_code():

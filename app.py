@@ -1,7 +1,4 @@
-"""TraceLab AI Coding exam platform. Run: uvicorn app:app --reload --port 8000.
-
-Includes SQLite accounts, role-based access, exam codes and candidate records.
-"""
+"""TraceLab AI Coding exam platform with SQLite/PostgreSQL and Redis fallback."""
 import ast
 import hashlib
 import hmac
@@ -50,6 +47,9 @@ def agent_mode():
 
 
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(ROOT / "data" / "exam.db")))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USING_POSTGRES = DATABASE_URL.startswith(("postgresql://", "postgres://"))
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 REPO_ROOT = DB_PATH.parent / "session_repos"
 REPO_ROOT.mkdir(parents=True, exist_ok=True)
@@ -152,20 +152,143 @@ class DockerTestQueue:
             }
 
 
-TEST_QUEUE = DockerTestQueue(TEST_MAX_CONCURRENT, TEST_MAX_QUEUED, TEST_QUEUE_TIMEOUT)
+class RedisTestQueue:
+    """Cross-process FIFO semaphore. Redis loss is detected before startup; local mode remains available."""
+
+    def __init__(self, url, max_concurrent, max_queued, wait_timeout):
+        import redis
+        self.client = redis.Redis.from_url(url, decode_responses=True, socket_timeout=2)
+        self.client.ping()
+        self.max_concurrent = max_concurrent
+        self.max_queued = max_queued
+        self.wait_timeout = wait_timeout
+        self.prefix = os.getenv("REDIS_QUEUE_PREFIX", "tracelab:tests")
+        self.waiting = f"{self.prefix}:waiting"
+        self.active = f"{self.prefix}:active"
+
+    def acquire(self, sid):
+        started = time.monotonic()
+        score = time.time_ns()
+        enqueue = """
+        if redis.call('ZSCORE', KEYS[1], ARGV[1]) or redis.call('ZSCORE', KEYS[2], ARGV[1]) then return -1 end
+        if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then return -2 end
+        redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1]); return 1
+        """
+        result = self.client.eval(enqueue, 2, self.waiting, self.active, sid, score, self.max_queued)
+        if result == -1:
+            raise HTTPException(409, "该候选人的测试已经在排队或执行中")
+        if result == -2:
+            raise HTTPException(429, "测试等待队列已满，请稍后重试")
+        promote = """
+        redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tonumber(ARGV[2]))
+        local rank=redis.call('ZRANK', KEYS[1], ARGV[1])
+        if rank and rank < tonumber(ARGV[3]) and redis.call('ZCARD', KEYS[2]) < tonumber(ARGV[3]) then
+          redis.call('ZREM', KEYS[1], ARGV[1]); redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]); return 1
+        end
+        return 0
+        """
+        while time.monotonic() - started < self.wait_timeout:
+            expiry = time.time() - 60
+            if self.client.eval(promote, 2, self.waiting, self.active, sid, expiry,
+                                self.max_concurrent, time.time()):
+                return time.monotonic() - started
+            time.sleep(0.15)
+        self.client.zrem(self.waiting, sid)
+        raise HTTPException(504, "测试排队超时，请稍后重试")
+
+    def release(self, sid):
+        self.client.zrem(self.active, sid)
+
+    def status(self, sid):
+        if self.client.zscore(self.active, sid) is not None:
+            state, position = "running", 0
+        else:
+            rank = self.client.zrank(self.waiting, sid)
+            state, position = ("queued", rank + 1) if rank is not None else ("idle", None)
+        return {"state": state, "position": position, "active": self.client.zcard(self.active),
+                "queued": self.client.zcard(self.waiting), "max_concurrent": self.max_concurrent,
+                "max_queued": self.max_queued}
+
+
+try:
+    TEST_QUEUE = RedisTestQueue(REDIS_URL, TEST_MAX_CONCURRENT, TEST_MAX_QUEUED, TEST_QUEUE_TIMEOUT) if REDIS_URL else DockerTestQueue(TEST_MAX_CONCURRENT, TEST_MAX_QUEUED, TEST_QUEUE_TIMEOUT)
+    TEST_QUEUE_BACKEND = "redis" if REDIS_URL else "memory"
+except Exception:
+    TEST_QUEUE = DockerTestQueue(TEST_MAX_CONCURRENT, TEST_MAX_QUEUED, TEST_QUEUE_TIMEOUT)
+    TEST_QUEUE_BACKEND = "memory-fallback"
 
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class PostgresConnection:
+    def __init__(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        self.connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+    def execute(self, sql, params=()):
+        return self.connection.execute(sql.replace("?", "%s"), params)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.connection.rollback() if exc_type else self.connection.commit()
+        self.connection.close()
+
+    def close(self):
+        self.connection.close()
+
+
 def db():
+    if USING_POSTGRES:
+        return PostgresConnection()
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+def setup_postgres():
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL, display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('candidate','examiner')), created_at TEXT NOT NULL,
+            locale TEXT NOT NULL DEFAULT 'zh-CN')""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))")
+        conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL, expires_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL,
+            files TEXT NOT NULL, notes TEXT NOT NULL, last_result TEXT, submission TEXT,
+            candidate_name TEXT NOT NULL DEFAULT '未命名候选人', exam_code TEXT,
+            duration_minutes INTEGER NOT NULL DEFAULT 60, ai_limit INTEGER NOT NULL DEFAULT 10,
+            joined_at TEXT, user_id TEXT, created_by_user_id TEXT, exam_template_id TEXT,
+            deadline_at TEXT, valid_from TEXT, valid_until TEXT, max_attempts INTEGER NOT NULL DEFAULT 1,
+            assigned_user_ids TEXT NOT NULL DEFAULT '[]', revoked_at TEXT, paused_at TEXT,
+            pause_remaining_seconds INTEGER, revision INTEGER NOT NULL DEFAULT 0,
+            auto_submitted INTEGER NOT NULL DEFAULT 0)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS events (
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, session_id TEXT NOT NULL,
+            at TEXT NOT NULL, type TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT, event_hash TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS test_jobs (
+            session_id TEXT PRIMARY KEY, state TEXT NOT NULL, position INTEGER,
+            created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT)""")
+        for sql in ("CREATE INDEX IF NOT EXISTS idx_sessions_exam_code ON sessions(exam_code)",
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_creator ON sessions(created_by_user_id)",
+                    "CREATE INDEX IF NOT EXISTS idx_auth_user ON auth_sessions(user_id)"):
+            conn.execute(sql)
+        conn.execute("UPDATE test_jobs SET state='interrupted',finished_at=? WHERE state IN ('queued','running')", (now(),))
+
+
 def setup_db():
+    if USING_POSTGRES:
+        setup_postgres()
+        return
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""CREATE TABLE IF NOT EXISTS sessions (
@@ -219,6 +342,22 @@ def setup_db():
         user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "locale" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN locale TEXT NOT NULL DEFAULT 'zh-CN'")
+        session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        p0_migrations = {
+            "exam_template_id": "TEXT", "deadline_at": "TEXT", "valid_from": "TEXT",
+            "valid_until": "TEXT", "max_attempts": "INTEGER NOT NULL DEFAULT 1",
+            "assigned_user_ids": "TEXT NOT NULL DEFAULT '[]'", "revoked_at": "TEXT",
+            "paused_at": "TEXT", "pause_remaining_seconds": "INTEGER",
+            "revision": "INTEGER NOT NULL DEFAULT 0", "auto_submitted": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, definition in p0_migrations.items():
+            if name not in session_columns:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS test_jobs (
+            session_id TEXT PRIMARY KEY, state TEXT NOT NULL, position INTEGER,
+            created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT)""")
+        conn.execute("UPDATE test_jobs SET state='interrupted',finished_at=? WHERE state IN ('queued','running')",
+                     (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
 
 
 setup_db()
@@ -385,13 +524,58 @@ def row_or_404(sid):
     return r
 
 
+def parse_time(value):
+    return datetime.fromisoformat(value) if value else None
+
+
+def remaining_seconds(r):
+    if r["status"] == "paused":
+        return max(0, int(r["pause_remaining_seconds"] or 0))
+    deadline = parse_time(r["deadline_at"])
+    if not deadline:
+        deadline = parse_time(r["joined_at"] or r["created_at"]) + timedelta(minutes=r["duration_minutes"])
+    return max(0, int((deadline - datetime.now(timezone.utc)).total_seconds()))
+
+
+def effective_deadline(r):
+    deadline = parse_time(r["deadline_at"])
+    if not deadline:
+        deadline = parse_time(r["joined_at"] or r["created_at"]) + timedelta(minutes=r["duration_minutes"])
+    return deadline.isoformat(timespec="seconds")
+
+
+def finalize_submission(sid, automatic=False, reason=None):
+    r = row_or_404(sid)
+    if r["status"] == "submitted":
+        return
+    events = timeline(sid)
+    result = json.loads(r["last_result"]) if r["last_result"] else None
+    score = score_session(events, result, r["notes"])
+    submission = {"at": now(), "score": score, "automatic": automatic, "reason": reason}
+    signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
+    with db() as conn:
+        conn.execute("UPDATE sessions SET status='submitted',submission=?,auto_submitted=? WHERE id=?",
+                     (json.dumps(submission, ensure_ascii=False), int(automatic), sid))
+        event(conn, sid, "exam_auto_submitted" if automatic else "exam_submitted",
+              {"auto_subtotal": score["auto_subtotal"], "reason": reason})
+
+
+def enforce_deadline(sid):
+    r = row_or_404(sid)
+    if r["status"] == "active" and remaining_seconds(r) <= 0:
+        finalize_submission(sid, automatic=True, reason="time_expired")
+        return row_or_404(sid)
+    return r
+
+
 def require_active(r):
+    r = enforce_deadline(r["id"])
+    if r["status"] == "paused":
+        raise HTTPException(409, "考试已被考官暂停")
     if r["status"] != "active":
         raise HTTPException(409, "考试尚未开始或已经结束")
-    started_at = r["joined_at"] or r["created_at"]
-    elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds()
-    if elapsed >= r["duration_minutes"] * 60:
-        raise HTTPException(409, "考试时间已结束，请提交答卷")
+    return r
 
 
 def timeline(sid):
@@ -401,7 +585,7 @@ def timeline(sid):
 
 
 def session_view(sid):
-    r = row_or_404(sid)
+    r = enforce_deadline(sid)
     task = get_task(r["task_id"])
     files = json.loads(r["files"])
     entry_file = task["entry"]["file"]
@@ -422,6 +606,8 @@ def session_view(sid):
         "exam_code": r["exam_code"], "status": r["status"], "created_at": r["created_at"],
         "started_at": r["joined_at"] or r["created_at"],
         "duration_minutes": r["duration_minutes"], "ai_limit": r["ai_limit"], "ai_used": ai_used,
+        "deadline_at": effective_deadline(r), "remaining_seconds": remaining_seconds(r),
+        "revision": r["revision"], "auto_submitted": bool(r["auto_submitted"]),
         "files": files, "notes": r["notes"],
         "last_result": json.loads(r["last_result"]) if r["last_result"] else None,
         "submission": submission,
@@ -438,6 +624,7 @@ def session_view(sid):
 class SaveFile(BaseModel):
     path: str
     content: str = Field(max_length=100_000)
+    revision: int | None = Field(default=None, ge=0)
 
 
 class Notes(BaseModel):
@@ -456,6 +643,15 @@ class CreateExam(BaseModel):
     task_id: str = Field(default=TASKS[0]["id"], min_length=1, max_length=80)
     duration_minutes: int = Field(default=60, ge=5, le=480)
     ai_limit: int = Field(default=10, ge=0, le=100)
+    candidate_user_ids: list[str] = Field(default_factory=list, max_length=500)
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    max_attempts: int = Field(default=1, ge=1, le=10)
+
+
+class ExamControl(BaseModel):
+    action: str = Field(pattern=r"^(pause|resume|revoke|end|extend)$")
+    minutes: int | None = Field(default=None, ge=1, le=240)
 
 
 class JoinExam(BaseModel):
@@ -516,7 +712,7 @@ def register(data: RegisterAccount, response: Response):
     salt, digest = password_digest(data.password)
     user_id = str(uuid.uuid4())
     with db() as conn:
-        if conn.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+        if conn.execute("SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone():
             raise HTTPException(409, "用户名已注册，请直接登录")
         conn.execute("""INSERT INTO users
             (id,username,display_name,password_hash,password_salt,role,created_at,locale)
@@ -533,7 +729,7 @@ def login(data: LoginAccount, response: Response, request: Request):
     key = login_key(request, data.username)
     check_login_rate(key)
     with db() as conn:
-        user = conn.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE",
+        user = conn.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?)",
                             (data.username.strip(),)).fetchone()
         if not user:
             record_login_failure(key)
@@ -598,8 +794,37 @@ def examiner_index(request: Request):
 @app.get("/api/health")
 def health():
     return {"ok": True, "docker_available": bool(shutil.which("docker")),
+            "database_backend": "postgresql" if USING_POSTGRES else "sqlite",
+            "test_queue_backend": TEST_QUEUE_BACKEND,
             "agent_mode": agent_mode(),
             "agent_model": llm_settings()["model"] if agent_mode() == "live" else None}
+
+
+@app.post("/api/admin/backup")
+def create_backup(request: Request):
+    require_role(request, "examiner")
+    backup_dir = DB_PATH.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if USING_POSTGRES:
+        target = backup_dir / f"exam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+        payload = {}
+        with db() as conn:
+            for table in ("users", "auth_sessions", "sessions", "events", "test_jobs"):
+                payload[table] = list(conn.execute(f"SELECT * FROM {table}").fetchall())
+        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        target.chmod(0o600)
+        return {"ok": True, "file": target.name, "bytes": target.stat().st_size,
+                "note": "生产环境还应配置 pg_dump 和异地备份"}
+    target = backup_dir / f"exam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.db"
+    source = db()
+    destination = sqlite3.connect(target)
+    try:
+        source.backup(destination)
+    finally:
+        destination.close()
+        source.close()
+    target.chmod(0o600)
+    return {"ok": True, "file": target.name, "bytes": target.stat().st_size}
 
 
 @app.get("/api/tasks")
@@ -694,12 +919,24 @@ def create_exam(data: CreateExam, request: Request):
     sid = str(uuid.uuid4())
     with db() as conn:
         code = new_exam_code(conn)
+        if data.valid_from and data.valid_until and data.valid_until <= data.valid_from:
+            raise HTTPException(422, "考试结束时间必须晚于开始时间")
+        if data.candidate_user_ids:
+            placeholders = ",".join("?" for _ in data.candidate_user_ids)
+            count = conn.execute(f"SELECT COUNT(*) AS count FROM users WHERE role='candidate' AND id IN ({placeholders})",
+                                 data.candidate_user_ids).fetchone()["count"]
+            if count != len(set(data.candidate_user_ids)):
+                raise HTTPException(422, "指定的考生账号中包含无效项")
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             exam_code,duration_minutes,ai_limit,joined_at,created_by_user_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             exam_code,duration_minutes,ai_limit,joined_at,created_by_user_id,valid_from,valid_until,
+             max_attempts,assigned_user_ids)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, data.task_id, now(), "waiting", json.dumps(task["starter"], ensure_ascii=False), "", None, None,
-             "等待候选人", code, data.duration_minutes, data.ai_limit, None, user["id"]))
+             "等待候选人", code, data.duration_minutes, data.ai_limit, None, user["id"],
+             data.valid_from.isoformat() if data.valid_from else None,
+             data.valid_until.isoformat() if data.valid_until else None, data.max_attempts,
+             json.dumps(list(dict.fromkeys(data.candidate_user_ids)))))
         event(conn, sid, "exam_created", {"task_id": data.task_id, "duration_minutes": data.duration_minutes,
                                            "ai_limit": data.ai_limit, "exam_code": code})
     return session_view(sid)
@@ -707,16 +944,31 @@ def create_exam(data: CreateExam, request: Request):
 
 @app.get("/api/exams/{exam_code}/preview")
 def preview_exam(exam_code: str, request: Request):
-    require_role(request, "candidate")
+    user = require_role(request, "candidate")
     code = exam_code.strip().upper()
     with db() as conn:
         r = conn.execute(
-            "SELECT task_id,duration_minutes,ai_limit FROM sessions "
+            "SELECT * FROM sessions "
             "WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1",
             (code,),
         ).fetchone()
     if not r:
         raise HTTPException(404, "考试码不存在，请联系考官确认")
+    if r["revoked_at"]:
+        raise HTTPException(410, "该考试码已被撤销")
+    current = datetime.now(timezone.utc)
+    if parse_time(r["valid_from"]) and current < parse_time(r["valid_from"]):
+        raise HTTPException(403, "考试尚未到可进入时间")
+    if parse_time(r["valid_until"]) and current > parse_time(r["valid_until"]):
+        raise HTTPException(410, "考试码已过期")
+    assigned = json.loads(r["assigned_user_ids"] or "[]")
+    if assigned and user["id"] not in assigned:
+        raise HTTPException(403, "你不在该考试的指定考生名单中")
+    with db() as conn:
+        attempts = conn.execute("SELECT COUNT(*) AS count FROM sessions WHERE exam_template_id=? AND user_id=?",
+                                (r["id"], user["id"])).fetchone()["count"]
+    if attempts >= r["max_attempts"]:
+        raise HTTPException(409, "已达到该考试的最大参加次数")
     task = get_task(r["task_id"])
     return {
         "exam_code": code,
@@ -736,15 +988,30 @@ def join_exam(data: JoinExam, request: Request):
         r = conn.execute("SELECT * FROM sessions WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1", (code,)).fetchone()
         if not r:
             raise HTTPException(404, "考试码不存在，请联系考官确认")
+        if r["revoked_at"]:
+            raise HTTPException(410, "该考试码已被撤销")
+        current = datetime.now(timezone.utc)
+        if parse_time(r["valid_from"]) and current < parse_time(r["valid_from"]):
+            raise HTTPException(403, "考试尚未到可进入时间")
+        if parse_time(r["valid_until"]) and current > parse_time(r["valid_until"]):
+            raise HTTPException(410, "考试码已过期")
+        assigned = json.loads(r["assigned_user_ids"] or "[]")
+        if assigned and user["id"] not in assigned:
+            raise HTTPException(403, "你不在该考试的指定考生名单中")
+        attempts = conn.execute("SELECT COUNT(*) AS count FROM sessions WHERE exam_template_id=? AND user_id=?",
+                                (r["id"], user["id"])).fetchone()["count"]
+        if attempts >= r["max_attempts"]:
+            raise HTTPException(409, "已达到该考试的最大参加次数")
         started_at = now()
+        deadline_at = (datetime.now(timezone.utc) + timedelta(minutes=r["duration_minutes"])).isoformat(timespec="seconds")
         sid = str(uuid.uuid4())
         conn.execute("""INSERT INTO sessions
             (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             exam_code,duration_minutes,ai_limit,joined_at,user_id,created_by_user_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             exam_code,duration_minutes,ai_limit,joined_at,user_id,created_by_user_id,exam_template_id,deadline_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
              name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at,
-             user["id"], r["created_by_user_id"]))
+             user["id"], r["created_by_user_id"], r["id"], deadline_at))
         event(conn, sid, "exam_started", {"title": get_task(r["task_id"])["title"], "candidate_name": name,
                                            "exam_template_id": r["id"]})
     init_session_repo(sid, json.loads(r["files"]))
@@ -772,6 +1039,39 @@ def create_session(request: Request, data: CreateSession | None = None):
 @app.get("/api/sessions/{sid}")
 def read_session(sid: str, request: Request):
     authorize_session(request, sid, examiner_read=True)
+    return session_view(sid)
+
+
+@app.post("/api/exams/{sid}/control")
+def control_exam(sid: str, data: ExamControl, request: Request):
+    user = require_role(request, "examiner")
+    r = row_or_404(sid)
+    if r["created_by_user_id"] and r["created_by_user_id"] != user["id"]:
+        raise HTTPException(403, "只能管理自己创建的考试")
+    with db() as conn:
+        if data.action == "revoke":
+            if r["status"] != "waiting": raise HTTPException(409, "只能撤销尚未开始的考试入口")
+            conn.execute("UPDATE sessions SET revoked_at=? WHERE id=?", (now(), sid))
+        elif data.action == "pause":
+            if r["status"] != "active": raise HTTPException(409, "只能暂停进行中的考试")
+            conn.execute("UPDATE sessions SET status='paused',paused_at=?,pause_remaining_seconds=? WHERE id=?",
+                         (now(), remaining_seconds(r), sid))
+        elif data.action == "resume":
+            if r["status"] != "paused": raise HTTPException(409, "该考试未暂停")
+            deadline = datetime.now(timezone.utc) + timedelta(seconds=r["pause_remaining_seconds"] or 0)
+            conn.execute("UPDATE sessions SET status='active',paused_at=NULL,deadline_at=? WHERE id=?",
+                         (deadline.isoformat(timespec="seconds"), sid))
+        elif data.action == "extend":
+            if r["status"] not in ("active", "paused"): raise HTTPException(409, "该考试不能延时")
+            seconds = data.minutes * 60
+            if r["status"] == "paused":
+                conn.execute("UPDATE sessions SET pause_remaining_seconds=pause_remaining_seconds+? WHERE id=?", (seconds, sid))
+            else:
+                deadline = (parse_time(r["deadline_at"]) or datetime.now(timezone.utc)) + timedelta(seconds=seconds)
+                conn.execute("UPDATE sessions SET deadline_at=? WHERE id=?", (deadline.isoformat(timespec="seconds"), sid))
+        event(conn, sid, "exam_controlled", {"action": data.action, "minutes": data.minutes})
+    if data.action == "end":
+        finalize_submission(sid, automatic=True, reason="examiner_ended")
     return session_view(sid)
 
 
@@ -804,7 +1104,10 @@ def code_version(sid: str, commit_id: str, path: str, request: Request):
 @app.put("/api/sessions/{sid}/file")
 def save_file(sid: str, data: SaveFile, request: Request):
     r, _ = authorize_session(request, sid)
-    require_active(r)
+    r = require_active(r)
+    if data.revision is not None and data.revision != r["revision"]:
+        raise HTTPException(409, detail={"message": "服务器上已有更新版本，请先合并再保存", "revision": r["revision"],
+                                         "files": json.loads(r["files"])})
     task = get_task(r["task_id"])
     if data.path not in task["editable"]:
         raise HTTPException(403, "该文件只读")
@@ -816,11 +1119,11 @@ def save_file(sid: str, data: SaveFile, request: Request):
         added = sum(1 for x in diff if x.startswith("+") and not x.startswith("+++"))
         removed = sum(1 for x in diff if x.startswith("-") and not x.startswith("---"))
         with db() as conn:
-            conn.execute("UPDATE sessions SET files=? WHERE id=?", (json.dumps(files, ensure_ascii=False), sid))
+            conn.execute("UPDATE sessions SET files=?,revision=revision+1 WHERE id=?", (json.dumps(files, ensure_ascii=False), sid))
             event(conn, sid, "code_edited", {"path": data.path, "added": added,
                                              "removed": removed, "diff": "\n".join(diff)[:6000]})
         commit_session_file(sid, data.path, data.content)
-    return {"ok": True}
+    return {"ok": True, "revision": row_or_404(sid)["revision"]}
 
 
 @app.put("/api/sessions/{sid}/notes")
@@ -1030,7 +1333,12 @@ def isolated_tests(task, files):
 @app.get("/api/sessions/{sid}/test-queue")
 async def test_queue_status(sid: str, request: Request):
     authorize_session(request, sid)
-    return TEST_QUEUE.status(sid)
+    status = TEST_QUEUE.status(sid)
+    with db() as conn:
+        job = conn.execute("SELECT state FROM test_jobs WHERE session_id=?", (sid,)).fetchone()
+    if status["state"] == "idle" and job and job["state"] in ("interrupted", "failed"):
+        status["last_state"] = job["state"]
+    return status
 
 
 @app.post("/api/sessions/{sid}/tests")
@@ -1039,9 +1347,22 @@ def run_tests(sid: str, request: Request):
     require_active(r)
     task = get_task(r["task_id"])
     files = json.loads(r["files"])
+    with db() as conn:
+        conn.execute("""INSERT INTO test_jobs(session_id,state,created_at) VALUES(?,?,?)
+            ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,created_at=excluded.created_at,
+            started_at=NULL,finished_at=NULL,error=NULL""", (sid, "queued", now()))
     queue_wait = TEST_QUEUE.acquire(sid)
     try:
+        with db() as conn:
+            conn.execute("UPDATE test_jobs SET state='running',started_at=? WHERE session_id=?", (now(), sid))
         result = isolated_tests(task, files)
+        with db() as conn:
+            conn.execute("UPDATE test_jobs SET state='finished',finished_at=? WHERE session_id=?", (now(), sid))
+    except Exception as exc:
+        with db() as conn:
+            conn.execute("UPDATE test_jobs SET state='failed',finished_at=?,error=? WHERE session_id=?",
+                         (now(), type(exc).__name__, sid))
+        raise
     finally:
         TEST_QUEUE.release(sid)
     result["at"] = now()
@@ -1084,14 +1405,33 @@ def submit(sid: str, request: Request):
     r, _ = authorize_session(request, sid)
     if r["status"] == "submitted":
         return session_view(sid)
-    events = timeline(sid)
-    result = json.loads(r["last_result"]) if r["last_result"] else None
-    score = score_session(events, result, r["notes"])
-    submission = {"at": now(), "score": score}
-    signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
-    with db() as conn:
-        conn.execute("UPDATE sessions SET status=?,submission=? WHERE id=?",
-                     ("submitted", json.dumps(submission, ensure_ascii=False), sid))
-        event(conn, sid, "exam_submitted", {"auto_subtotal": score["auto_subtotal"]})
+    finalize_submission(sid)
     return session_view(sid)
+
+
+DEADLINE_SWEEPER_STARTED = False
+DEADLINE_SWEEPER_LOCK = threading.Lock()
+
+
+def deadline_sweeper():
+    """Server-side safety net: submit expired sessions even when the browser disconnects."""
+    while True:
+        try:
+            with db() as conn:
+                rows = conn.execute("SELECT * FROM sessions WHERE status='active'").fetchall()
+            for row in rows:
+                if remaining_seconds(row) <= 0:
+                    finalize_submission(row["id"], automatic=True, reason="time_expired")
+        except Exception:
+            # A transient locked database must not stop future deadline checks.
+            pass
+        time.sleep(2)
+
+
+@app.on_event("startup")
+def start_deadline_sweeper():
+    global DEADLINE_SWEEPER_STARTED
+    with DEADLINE_SWEEPER_LOCK:
+        if not DEADLINE_SWEEPER_STARTED:
+            threading.Thread(target=deadline_sweeper, name="deadline-sweeper", daemon=True).start()
+            DEADLINE_SWEEPER_STARTED = True

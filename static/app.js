@@ -13,6 +13,8 @@ let toastTimer = null;
 let examPreviewData = null;
 let testQueueMonitorToken = 0;
 let authUser = null;
+let serverSyncAt = 0;
+let deadlineRefreshBusy = false;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -32,7 +34,11 @@ function showEnded(){
   $('endedName').textContent=session?.candidate_name||'候选人';$('endedTask').textContent=session?.task?.title||'编程考试';displayOverlay(true);
 }
 function pad(n) { return String(Math.max(0,n)).padStart(2,'0'); }
-function timeIsUp(){if(!session||session.status!=='active')return false;const elapsed=(Date.now()-new Date(session.started_at||session.created_at).getTime())/1000;return elapsed>=session.duration_minutes*60;}
+function draftKey(){return session?`tracelabDraft:${session.id}`:null;}
+function saveLocalDraft(){if(!session)return;localStorage.setItem(draftKey(),JSON.stringify({files:session.files,notes:session.notes,revision:session.revision||0,at:Date.now()}));}
+function clearLocalDraft(){if(session)localStorage.removeItem(draftKey());}
+function timeIsUp(){return Boolean(session&&session.status==='active'&&remainingTime()<=0);}
+function remainingTime(){if(!session)return 0;if(session.status==='paused')return session.remaining_seconds||0;return Math.max(0,Math.floor((new Date(session.deadline_at).getTime()-Date.now())/1000));}
 function clock() {
   if (!session) return;
   if (session.status === 'submitted') {
@@ -40,11 +46,11 @@ function clock() {
     $('timer').title = '考试已提交，计时已停止';
     return;
   }
-  const elapsed = Math.floor((Date.now()-new Date(session.started_at||session.created_at).getTime())/1000);
-  const left = Math.max(0, session.duration_minutes*60-elapsed);
+  const left = remainingTime();
   $('timer').textContent = `${pad(Math.floor(left/60))}:${pad(left%60)}`;
-  $('timer').title = left===0?'考试时间已结束，请提交答卷':'考试剩余时间';
-  if(left===0){$('sendPrompt').disabled=true;$('agentPrompt').disabled=true;$('analysisNotes').readOnly=true;$('runTestsBtn').disabled=true;document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=true);}
+  $('timer').title = session.status==='paused'?'考试已暂停':left===0?'正在自动交卷':'考试剩余时间';
+  if(session.status==='paused'||left===0){$('sendPrompt').disabled=true;$('agentPrompt').disabled=true;$('analysisNotes').readOnly=true;$('runTestsBtn').disabled=true;document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=true);}
+  if(left===0&&!deadlineRefreshBusy){deadlineRefreshBusy=true;refresh().then(()=>{if(session?.status==='submitted'){clearLocalDraft();showEnded();}}).finally(()=>deadlineRefreshBusy=false);}
 }
 function updateHeader() {
   $('sessionLabel').textContent = session? `${session.candidate_name || '候选人'} · ${session.id.slice(0,8).toUpperCase()}` : '尚未开始';
@@ -153,7 +159,7 @@ async function start(){
 function queueSave(promiseFn){ pending=pending.catch(()=>{}).then(promiseFn);return pending; }
 function scheduleCodeSave(){
   if(!session||session.status!=='active'||!session.task.editable.includes(currentFile))return;
-  setSaveState('◌ 正在编辑...');
+  session.files[currentFile]=$('codeEditor').value;saveLocalDraft();setSaveState('◌ 正在编辑...');
   clearTimeout(codeTimer);
   codeTimer=setTimeout(()=>saveCode(),650);
 }
@@ -165,14 +171,15 @@ function saveCode(){
   lastSavedCode=code;session.files[currentFile]=code;
   setSaveState('◌ 保存中...');
   return queueSave(async()=>{
-    await api(`/sessions/${session.id}/file`,{method:'PUT',body:JSON.stringify({path:currentFile,content:code})});
+    const saved=await api(`/sessions/${session.id}/file`,{method:'PUT',body:JSON.stringify({path:currentFile,content:code,revision:session.revision})});session.revision=saved.revision;
+    saveLocalDraft();
     setSaveState('● 已自动保存');
   }).catch(e=>{setSaveState('! 保存失败');notify(e.message);});
 }
 function scheduleNoteSave(){
   if(!session||session.status!=='active')return;
   $('noteCount').textContent=`${$('analysisNotes').value.length} 字`;
-  clearTimeout(notesTimer);notesTimer=setTimeout(()=>saveNotes(),650);
+  session.notes=$('analysisNotes').value;saveLocalDraft();clearTimeout(notesTimer);notesTimer=setTimeout(()=>saveNotes(),650);
 }
 function saveNotes(){
   clearTimeout(notesTimer);notesTimer=null;
@@ -234,7 +241,7 @@ function confirmDialog(title,msg,action){
 async function submit(){
   if(!session||session.status!=='active')return;
   $('submitBtn').disabled=true;
-  try{await flushAll();session=await api(`/sessions/${session.id}/submit`,{method:'POST'});updateHeader();drawChat();showEnded();notify('考试已提交');}
+  try{await flushAll();session=await api(`/sessions/${session.id}/submit`,{method:'POST'});clearLocalDraft();updateHeader();drawChat();showEnded();notify('考试已提交');}
   catch(e){notify('提交失败：'+e.message);updateHeader();}
 }
 function setup(){
@@ -288,10 +295,12 @@ async function boot(){
   if(sid){try{session=await api('/sessions/'+encodeURIComponent(sid));}catch(e){localStorage.removeItem('tracelabSession');}}
   if(!session){displayOverlay(true);return;}
   if(session.status==='submitted'){showEnded();return;}
-  displayOverlay(false);lastSavedNotes=session.notes;
+  displayOverlay(false);serverSyncAt=Date.now();let restored=false;
+  try{const draft=JSON.parse(localStorage.getItem(draftKey())||'null');if(draft&&draft.revision===session.revision&&draft.at>serverSyncAt-86400000){session.files={...session.files,...draft.files};session.notes=draft.notes??session.notes;restored=true;notify('已恢复本机未同步草稿');}}catch(e){clearLocalDraft();}
+  lastSavedNotes=restored?null:session.notes;
   if(!currentFile||!session.task.editable.includes(currentFile))currentFile=session.task.editable[0];
   renderTask();renderFileTree();renderFile();$('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
-  drawChat();updateMiniTest();updateHeader();
+  drawChat();updateMiniTest();updateHeader();if(restored)setTimeout(()=>{lastSavedCode=null;flushAll();},100);
 }
 async function showHistory(){
   $('historyOverlay').classList.remove('hidden');$('historyList').innerHTML='<p class="history-empty">正在加载…</p>';
