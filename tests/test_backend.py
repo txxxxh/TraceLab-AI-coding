@@ -267,7 +267,7 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
 
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) == 9
+    assert len(tasks) == 17
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
@@ -293,7 +293,7 @@ def test_recommendation_strictly_filters_each_role():
 
 def test_frontend_tasks_declare_node_isolation_runtime():
     tasks = client.get("/api/tasks", params={"role": "前端工程师"}).json()
-    assert len(tasks) == 2
+    assert len(tasks) == 4
     assert all(t["runtime"] == "node" for t in tasks)
     assert all(t["image"] == "node:22-slim" for t in tasks)
     assert structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"
