@@ -1,0 +1,10 @@
+.explorer-toolbar{height:36px;padding:0 8px 0 12px;display:flex;align-items:center;justify-content:space-between;gap:5px}
+.explorer-toolbar>div{display:flex;align-items:center;gap:3px}
+.explorer-toolbar button{border:0;background:transparent;color:#aaa;padding:4px 5px;font-size:10px;white-space:nowrap;cursor:pointer}
+.explorer-toolbar button:hover:not(:disabled){background:#303030;color:#fff}
+.explorer-toolbar button:disabled{opacity:.4;cursor:not-allowed}
+.tree-folder{cursor:pointer;gap:5px}
+.tree-folder:hover{background:#292929}
+.folder-caret{width:10px;color:#888;font-size:10px}
+.tree-children.collapsed{display:none}
+.file-entry{overflow:hidden;text-overflow:ellipsis}
