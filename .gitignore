@@ -5,6 +5,7 @@ __pycache__/
 .DS_Store
 *.pyc
 data/
+reports/
 docs/
 需求规格说明书模版.doc
 ~$规格说明书模版.doc
