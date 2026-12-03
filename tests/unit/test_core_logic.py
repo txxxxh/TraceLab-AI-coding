@@ -1,0 +1,289 @@
+﻿import asyncio
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import httpx
+import pytest
+import redis
+from fastapi import HTTPException
+
+from tasks import ROLE_TYPE_PREF, TASKS, public_task, recommend_tasks
+
+
+@pytest.mark.parametrize(("source", "entry", "status", "summary"), [
+    ("def calculate_total(\n", "calculate_total", "syntax_error", "\u8bed\u6cd5\u9519\u8bef"),
+    ("print('hi')", "calculate_total", "structural", "\u627e\u4e0d\u5230 calculate_total"),
+    ("class LRUCache: pass", "LRUCache", "structural", "\u68c0\u67e5\u901a\u8fc7"),
+    ("def two_sum(a, b): pass", "calculate_total", "structural", "\u627e\u4e0d\u5230 calculate_total"),
+])
+def test_structural_check(isolated_app, source, entry, status, summary):
+    result = isolated_app.structural_check(source, entry)
+    assert result["status"] == status
+    assert summary in result["summary"]
+    assert result["passed"] is result["total"] is None
+
+
+def test_structural_check_does_not_execute_top_level_code(isolated_app):
+    result = isolated_app.structural_check(
+        "raise RuntimeError('executed')\ndef solve(): pass", "solve",
+    )
+    assert result["status"] == "structural"
+    assert "\u68c0\u67e5\u901a\u8fc7" in result["summary"]
+
+
+@pytest.mark.parametrize(("passed", "result_score", "subtotal"), [(8, 32, 82), (10, 40, 90)])
+def test_score_logic(isolated_app, passed, result_score, subtotal):
+    events = [
+        {"id": 1, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 2, "type": "code_edited", "detail": {}},
+        {"id": 3, "type": "agent_prompt", "detail": {"mode": "live"}},
+        {"id": 4, "type": "agent_reply", "detail": {"mode": "live"}},
+        {"id": 5, "type": "tests_ran", "detail": {"total": 10}},
+    ]
+    score = isolated_app.score_session(events, {"passed": passed, "total": 10},
+                                       "this note is long enough and explains the root cause")
+    assert score["result"] == result_score
+    assert score["process"] == 30
+    assert score["agent"] == 20
+    assert score["quality"] is None
+    assert score["auto_subtotal"] == subtotal
+    assert score["max_auto"] == 90
+
+
+def test_simulated_agent_does_not_award_ai_score(isolated_app):
+    score = isolated_app.score_session(
+        [{"id": 1, "type": "agent_prompt", "detail": {"mode": "demo"}},
+         {"id": 2, "type": "agent_reply", "detail": {"mode": "demo"}}],
+        {"status": "structural", "passed": None, "total": None}, "",
+    )
+    assert score["agent"] is None
+    assert score["result"] is None
+    assert score["max_auto"] == 30
+    assert score["process"] == score["auto_subtotal"] == 0
+
+
+class FakeRedis:
+    """In-memory sorted sets and atomic queue script operations."""
+
+    def __init__(self):
+        self.sets = defaultdict(dict)
+        self.lock = threading.RLock()
+
+    def ping(self):
+        return True
+
+    def zadd(self, key, members):
+        with self.lock:
+            self.sets[key].update(members)
+
+    def zrem(self, key, member):
+        with self.lock:
+            self.sets[key].pop(member, None)
+
+    def zrank(self, key, member):
+        with self.lock:
+            members = self.sets[key]
+            if member not in members:
+                return None
+            return sorted(members, key=lambda item: (members[item], item)).index(member)
+
+    def zcard(self, key):
+        with self.lock:
+            return len(self.sets[key])
+
+    def zscore(self, key, member):
+        with self.lock:
+            return self.sets[key].get(member)
+
+    def zremrangebyscore(self, key, minimum, maximum):
+        with self.lock:
+            for member, score in list(self.sets[key].items()):
+                if minimum <= score <= maximum:
+                    self.zrem(key, member)
+
+    def eval(self, script, key_count, waiting, active, sid, *args):
+        assert key_count == 2
+        with self.lock:
+            if "ZREMRANGEBYSCORE" in script:
+                expiry, capacity, timestamp = args
+                self.zremrangebyscore(active, float("-inf"), expiry)
+                rank = self.zrank(waiting, sid)
+                if rank is None or rank >= capacity or self.zcard(active) >= capacity:
+                    return 0
+                self.zrem(waiting, sid)
+                self.zadd(active, {sid: timestamp})
+                return 1
+            assert "ZSCORE" in script
+            score, capacity = args
+            if any(self.zscore(key, sid) is not None for key in (waiting, active)):
+                return -1
+            if self.zcard(waiting) >= capacity:
+                return -2
+            self.zadd(waiting, {sid: score})
+            return 1
+
+
+@pytest.fixture(params=["memory", "redis"])
+def queue_factory(request, isolated_app, monkeypatch):
+    if request.param == "memory":
+        return isolated_app.DockerTestQueue
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *args, **kwargs: FakeRedis())
+
+    def create(**limits):
+        return isolated_app.RedisTestQueue("redis://unused", **limits)
+
+    return create
+
+
+def wait_for_queue_position(queue, sid, position):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        state = queue.status(sid)
+        if state["state"] == "queued" and state["position"] == position:
+            return state
+        time.sleep(0.01)
+    pytest.fail(f"{sid} did not reach position {position}: {queue.status(sid)}")
+
+
+def test_queue_fifo_capacity_and_duplicate_sessions(queue_factory):
+    queue = queue_factory(max_concurrent=1, max_queued=2, wait_timeout=4)
+    assert queue.status("first")["state"] == "idle"
+    queue.acquire("first")
+    assert queue.status("first")["state"] == "running"
+    with pytest.raises(HTTPException) as duplicate:
+        queue.acquire("first")
+    assert duplicate.value.status_code == 409
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        second = pool.submit(queue.acquire, "second")
+        state = wait_for_queue_position(queue, "second", 1)
+        assert state["active"] == 1
+        third = pool.submit(queue.acquire, "third")
+        assert wait_for_queue_position(queue, "third", 2)["queued"] == 2
+        with pytest.raises(HTTPException) as duplicate:
+            queue.acquire("third")
+        assert duplicate.value.status_code == 409
+        with pytest.raises(HTTPException) as full:
+            queue.acquire("overflow")
+        assert full.value.status_code == 429
+
+        queue.release("first")
+        assert second.result(timeout=2) >= 0
+        assert queue.status("second")["state"] == "running"
+        assert queue.status("first")["state"] == "idle"
+        wait_for_queue_position(queue, "third", 1)
+        assert not third.done()
+        queue.release("second")
+        assert third.result(timeout=2) >= 0
+        queue.release("third")
+        assert queue.status("third")["state"] == "idle"
+
+
+def test_queue_timeout_clears_waiting_slot(queue_factory):
+    queue = queue_factory(max_concurrent=1, max_queued=1, wait_timeout=0.25)
+    queue.acquire("running")
+    with pytest.raises(HTTPException) as timeout:
+        queue.acquire("waiting")
+    assert timeout.value.status_code == 504
+    assert queue.status("waiting")["state"] == "idle"
+    assert queue.status("waiting")["queued"] == 0
+    queue.release("running")
+    queue.acquire("waiting")
+    assert queue.status("waiting")["active"] == 1
+    queue.release("waiting")
+
+
+def test_redis_promotion_reclaims_expired_active_slots(isolated_app, monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *args, **kwargs: fake)
+    queue = isolated_app.RedisTestQueue("redis://unused", max_concurrent=1, max_queued=1, wait_timeout=1)
+    fake.zadd(queue.active, {"expired": time.time() - 61})
+    queue.acquire("next")
+    assert queue.status("expired")["state"] == "idle"
+    assert queue.status("next")["active"] == 1
+    queue.release("next")
+
+
+def test_public_tasks_exclude_hidden_tests():
+    for task in TASKS:
+        assert "hidden_tests" in task
+        assert "hidden_tests" not in public_task(task)
+        assert public_task(task)["id"] == task["id"]
+
+
+@pytest.mark.parametrize("role", ROLE_TYPE_PREF)
+def test_recommendations_only_include_public_tasks_from_requested_role(role):
+    recommendations = recommend_tasks(role)
+    assert recommendations
+    assert all(item["task"]["role"] == role for item in recommendations)
+    assert all("hidden_tests" not in item["task"] for item in recommendations)
+    scores = [item["score"] for item in recommendations]
+    assert scores == sorted(scores, reverse=True)
+    assert min(scores) >= 10
+
+
+def test_llm_settings_defaults_and_mode(isolated_app, monkeypatch):
+    assert isolated_app.llm_settings() == {
+        "api_key": "",
+        "model": "qwen-flash",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    }
+    assert isolated_app.agent_mode() == "demo"
+    monkeypatch.setenv("LLM_API_KEY", "  ")
+    assert isolated_app.agent_mode() == "demo"
+    monkeypatch.setenv("LLM_API_KEY", "  fake-key  ")
+    monkeypatch.setenv("LLM_MODEL", "  ")
+    monkeypatch.setenv("LLM_BASE_URL", " https://llm.invalid/v1/ ")
+    assert isolated_app.agent_mode() == "live"
+    assert isolated_app.llm_settings() == {
+        "api_key": "fake-key", "model": "qwen-flash", "base_url": "https://llm.invalid/v1",
+    }
+
+
+def test_llm_provider_errors_redact_response_and_key(isolated_app, monkeypatch):
+    secret = "fake-provider-key"
+    monkeypatch.setenv("LLM_API_KEY", secret)
+    client = httpx.AsyncClient
+
+    def reject(request):
+        assert request.headers["authorization"] == f"Bearer {secret}"
+        return httpx.Response(401, text=f"provider diagnostic: {secret}")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
+                        client(transport=httpx.MockTransport(reject), **kwargs))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(isolated_app.call_qwen([]))
+    assert error.value.status_code == 502
+    assert "401" in error.value.detail
+    assert secret not in error.value.detail
+    assert "provider diagnostic" not in error.value.detail
+
+
+def test_setup_db_migrates_legacy_exam_code_index_and_preserves_data(isolated_app, tmp_path, monkeypatch):
+    database = tmp_path / "legacy.db"
+    monkeypatch.setattr(isolated_app, "DB_PATH", database)
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at TEXT NOT NULL,
+                status TEXT NOT NULL, files TEXT NOT NULL, notes TEXT NOT NULL,
+                last_result TEXT, submission TEXT, exam_code TEXT
+            );
+            CREATE UNIQUE INDEX idx_sessions_exam_code ON sessions(exam_code);
+            INSERT INTO sessions VALUES ('legacy', 'task', 'date', 'waiting', '{}', 'notes', NULL, NULL, 'CODE');
+        """)
+
+    isolated_app.setup_db()
+    isolated_app.setup_db()
+    with closing(isolated_app.db()) as conn, conn:
+        row = conn.execute("SELECT * FROM sessions WHERE id='legacy'").fetchone()
+        assert (row["exam_code"], row["notes"], row["revision"], row["max_attempts"]) == ("CODE", "notes", 0, 1)
+        conn.execute("""
+            INSERT INTO sessions (id, task_id, created_at, status, files, notes, exam_code)
+            VALUES ('new', 'task', 'date', 'active', '{}', '', 'CODE')
+        """)
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE exam_code='CODE'").fetchone()[0] == 2
