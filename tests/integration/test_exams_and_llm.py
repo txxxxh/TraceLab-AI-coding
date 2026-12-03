@@ -184,3 +184,4 @@ def test_python_runner_preinstalls_numpy(isolated_app):
     assert isolated_app.PYTHON_RUNNER_IMAGE == "tracelab-python-runner:3.12-v1"
     assert "runner-requirements.txt" in content
     assert "numpy==" in dependencies
+

@@ -97,3 +97,4 @@ def test_p0_optimistic_revision_and_backup(candidate_client, examiner_client):
     assert conflict.status_code == 409
     backup = examiner.post("/api/admin/backup")
     assert backup.status_code == 200 and backup.json()["bytes"] > 0
+
