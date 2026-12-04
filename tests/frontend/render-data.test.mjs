@@ -6,6 +6,10 @@ import {
   detailStatusText,
   formatScore,
   scorePercent,
+  renderChat,
+  renderTimeline,
+  renderDiff,
+  renderReport,
 } from '../../static/lib/render-data.mjs';
 
 test('eventInfo formats known event types', () => {
@@ -54,4 +58,79 @@ test('scorePercent clamps to 100 and handles null', () => {
   assert.equal(scorePercent(undefined, 40), 0);
   assert.equal(scorePercent(32, 40), 80);
   assert.equal(scorePercent(100, 40), 100);
+});
+
+test('renderChat escapes prompt/answer and marks demo agent', () => {
+  const events = [
+    { type: 'agent_prompt', detail: { prompt: '<script>alert(1)</script>' } },
+    { type: 'agent_reply', detail: { mode: 'demo', answer: '回复 <b>x</b>' } },
+  ];
+  const html = renderChat(events);
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('&lt;b&gt;x&lt;/b&gt;'));
+  assert.ok(html.includes('DEMO AGENT'));
+  assert.equal(renderChat([]), '<div class="examiner-empty">候选人尚未使用 AI 助手</div>');
+});
+
+test('renderTimeline reverses events and escapes fields', () => {
+  const events = [
+    { type: 'exam_started', at: '2026-01-01T00:00:00Z', detail: { candidate_name: '张<三>' } },
+    { type: 'tests_ran', at: '2026-01-01T00:01:00Z', detail: { summary: '5/5' } },
+  ];
+  const html = renderTimeline(events);
+  assert.ok(html.indexOf('执行测试') < html.indexOf('考试开始'), 'latest event renders first');
+  assert.ok(html.includes('张&lt;三&gt;'));
+  assert.equal(renderTimeline([]), '<div class="examiner-empty">暂无操作记录</div>');
+});
+
+test('renderDiff classifies added/removed/meta/context lines and escapes', () => {
+  const diff = '+++ b/app.py\n@@ -1 +1 @@\n-<old>\n+<new>\n unchanged';
+  const html = renderDiff(diff);
+  assert.ok(html.includes('<span class="meta">+++ b/app.py</span>'));
+  assert.ok(html.includes('<span class="minus">-&lt;old&gt;</span>'));
+  assert.ok(html.includes('<span class="plus">+&lt;new&gt;</span>'));
+  assert.ok(html.includes('<span class=""> unchanged</span>'));
+  assert.equal(renderDiff(null), '尚未修改代码');
+  assert.equal(renderDiff(''), '尚未修改代码');
+});
+
+test('renderReport shows integrity warning and score cards', () => {
+  const session = {
+    candidate_name: '李<四>',
+    audit_integrity: false,
+    submission_integrity: true,
+    submission: {
+      at: '2026-01-01T00:02:00Z',
+      score: {
+        result: 32, process: 20, agent: null, quality: null,
+        auto_subtotal: 52, max_auto: 90, remark: '备注 <提示>',
+      },
+    },
+  };
+  const html = renderReport(session);
+  assert.ok(html.includes('李&lt;四&gt;'));
+  assert.ok(html.includes('integrity-warning'));
+  assert.ok(html.includes('备注 &lt;提示&gt;'));
+  assert.ok(html.includes('32<span> / 40</span>'));
+  assert.ok(html.includes('待评<span> / 10</span>'));
+});
+
+test('renderReport shows empty state when no submission', () => {
+  const html = renderReport({ candidate_name: 'x' });
+  assert.ok(html.includes('考试尚未提交'));
+});
+
+test('renderReport omits warning when integrity passes', () => {
+  const session = {
+    candidate_name: '王',
+    audit_integrity: true,
+    submission_integrity: true,
+    submission: {
+      at: '2026-01-01T00:02:00Z',
+      score: { result: null, process: 0, agent: null, quality: null, auto_subtotal: 0, max_auto: 30, remark: '' },
+    },
+  };
+  const html = renderReport(session);
+  assert.ok(!html.includes('integrity-warning'));
+  assert.ok(html.includes('完整性校验通过'));
 });
