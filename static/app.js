@@ -15,6 +15,10 @@ let authUser = null;
 let serverSyncAt = 0;
 let deadlineRefreshBusy = false;
 let selectedFolder = null;
+let terminalCwd = '';
+let terminalHistory = [];
+let terminalHistoryIndex = 0;
+let terminalBusy = false;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -70,6 +74,8 @@ function updateHeader() {
   $('agentPrompt').disabled = locked||session.ai_used>=session.ai_limit;
   $('analysisNotes').readOnly = locked;
   $('runTestsBtn').disabled = locked;
+  $('terminalInput').disabled = locked || terminalBusy;
+  $('terminalRunBtn').disabled = locked || terminalBusy;
   if(currentFile){
     const editable=isEditableFile(currentFile);
     $('codeEditor').readOnly=!editable;
@@ -102,6 +108,10 @@ function syncPaneButtons(){
 function resetWorkbench(){
   $('ideShell').classList.remove('explorer-collapsed','agent-open','agent-collapsed');
   selectedFolder=sourceRoot();
+  terminalCwd='';terminalHistory=[];terminalHistoryIndex=0;terminalBusy=false;
+  $('terminalPrompt').textContent='/workspace $';
+  $('terminalOutput').textContent='可输入 ls、python app/factors.py 或 python -m unittest discover -s tests -v。每条命令在独立容器中运行，文件改动请在左侧编辑器保存。';
+  $('terminalPanel').classList.add('hidden');
   syncPaneButtons();
 }
 function renderTask(){
@@ -295,10 +305,40 @@ async function changeFile(path){
   if(window.matchMedia('(max-width: 700px)').matches){$('ideShell').classList.add('explorer-collapsed');syncPaneButtons();}
 }
 function showConsole(r){
+  $('terminalPanel').classList.add('hidden');
   $('testConsole').classList.remove('hidden');
   $('testSummary').textContent=r.summary;
   $('testOutput').textContent=r.output|| (r.status==='structural'?'当前未执行容器测试，请确认 Docker 已启动并已拉取题目所需镜像。':r.status==='syntax_error'?'请先修复语法错误。':'（未产生详细输出）');
   updateMiniTest();
+}
+function appendTerminal(text){
+  const output=$('terminalOutput');
+  output.textContent+=text;
+  output.scrollTop=output.scrollHeight;
+}
+async function runTerminal(event){
+  event.preventDefault();
+  if(!session||session.status!=='active'||terminalBusy)return;
+  const input=$('terminalInput');
+  const command=input.value.trim();
+  if(!command)return;
+  input.value='';
+  terminalHistory.push(command);
+  terminalHistoryIndex=terminalHistory.length;
+  appendTerminal(`\n${$('terminalPrompt').textContent} ${command}\n`);
+  terminalBusy=true;
+  updateHeader();
+  try{
+    await flushAll();
+    const result=await api(`/sessions/${session.id}/terminal`,{
+      method:'POST',body:JSON.stringify({command,cwd:terminalCwd}),
+    });
+    terminalCwd=result.cwd;
+    $('terminalPrompt').textContent=`/workspace${terminalCwd?'/'+terminalCwd:''} $`;
+    if(result.output)appendTerminal(result.output.replace(/\n?$/,'\n'));
+    if(result.exit_code!==0)appendTerminal(`[退出码 ${result.exit_code}]\n`);
+  }catch(error){appendTerminal(`命令执行失败：${error.message}\n`);}
+  finally{terminalBusy=false;updateHeader();input.focus();}
 }
 const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
 async function monitorTestQueue(button,token){
@@ -352,9 +392,28 @@ function setup(){
   $('analysisNotes').addEventListener('input',scheduleNoteSave);
   $('runTestsBtn').addEventListener('click',runTests);
   $('closeConsole').addEventListener('click',()=>$('testConsole').classList.add('hidden'));
-  $('viewDiffBtn').addEventListener('click',async()=>{await flushAll();await refresh();$('testConsole').classList.remove('hidden');$('testSummary').textContent='当前代码 Diff';$('testOutput').textContent=session.diff||'尚未修改代码';});
+  $('viewDiffBtn').addEventListener('click',async()=>{await flushAll();await refresh();$('terminalPanel').classList.add('hidden');$('testConsole').classList.remove('hidden');$('testSummary').textContent='当前代码 Diff';$('testOutput').textContent=session.diff||'尚未修改代码';});
   $('viewVersionsBtn').addEventListener('click',async()=>{await flushAll();await showVersions();});
   $('closeVersions').addEventListener('click',()=>$('versionsOverlay').classList.add('hidden'));
+  $('toggleTerminalBtn').addEventListener('click',()=>{
+    const opening=$('terminalPanel').classList.contains('hidden');
+    $('terminalPanel').classList.toggle('hidden',!opening);
+    if(opening){$('testConsole').classList.add('hidden');$('terminalInput').focus();}
+  });
+  $('closeTerminal').addEventListener('click',()=>$('terminalPanel').classList.add('hidden'));
+  $('clearTerminal').addEventListener('click',()=>$('terminalOutput').textContent='');
+  $('terminalForm').addEventListener('submit',runTerminal);
+  $('terminalInput').addEventListener('keydown',event=>{
+    if(event.key==='ArrowUp'&&terminalHistoryIndex>0){
+      event.preventDefault();terminalHistoryIndex--;
+      event.target.value=terminalHistory[terminalHistoryIndex];
+    }else if(event.key==='ArrowDown'&&terminalHistoryIndex<terminalHistory.length){
+      event.preventDefault();terminalHistoryIndex++;
+      event.target.value=terminalHistory[terminalHistoryIndex]||'';
+    }else if(event.key.toLowerCase()==='l'&&event.ctrlKey){
+      event.preventDefault();$('terminalOutput').textContent='';
+    }
+  });
   $('agentPrompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendPrompt();}});
   $('sendPrompt').addEventListener('click',sendPrompt);
   $('checkLLM').addEventListener('click',async()=>{

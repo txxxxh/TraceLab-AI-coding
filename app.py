@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -90,6 +91,11 @@ TEST_MAX_CONCURRENT = max(1, int(os.getenv("TEST_MAX_CONCURRENT", "4")))
 TEST_MAX_QUEUED = max(1, int(os.getenv("TEST_MAX_QUEUED", "32")))
 TEST_QUEUE_TIMEOUT = max(30, int(os.getenv("TEST_QUEUE_TIMEOUT", "180")))
 PYTHON_RUNNER_IMAGE = os.getenv("PYTHON_RUNNER_IMAGE", "tracelab-python-runner:3.12-v1")
+TERMINAL_TIMEOUT_SECONDS = 10
+TERMINAL_MAX_OUTPUT_BYTES = 16_000
+TERMINAL_SLOTS = threading.BoundedSemaphore(2)
+TERMINAL_ACTIVE = set()
+TERMINAL_LOCK = threading.Lock()
 
 
 class DockerTestQueue:
@@ -820,6 +826,11 @@ class Notes(BaseModel):
 
 class AgentPrompt(BaseModel):
     prompt: str = Field(min_length=1, max_length=4000)
+
+
+class TerminalCommand(BaseModel):
+    command: str = Field(min_length=1, max_length=500)
+    cwd: str = Field(default="", max_length=240)
 
 
 class CreateSession(BaseModel):
@@ -1634,6 +1645,155 @@ def isolated_tests(task, files):
         return {"status": "passed" if p.returncode == 0 else "failed",
                 "summary": f"{passed}/{total} 项测试通过 · {time.monotonic()-start:.1f}s",
                 "passed": passed, "total": total, "output": output}
+
+
+def materialize_terminal_workspace(work, task, files, directories):
+    """Expose only the candidate's visible snapshot to a read-only container."""
+    work = work.resolve()
+    work.chmod(0o755)
+    for path, content in files.items():
+        if path not in task["starter"] and not is_editable_file_path(task, path):
+            continue
+        target = (work / path).resolve()
+        if work not in target.parents:
+            raise HTTPException(422, "工作区文件路径无效")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    for path in directories:
+        if validate_workspace_path(task, path) != path:
+            raise HTTPException(422, "工作区文件夹路径无效")
+        (work / path).mkdir(parents=True, exist_ok=True)
+    if task.get("runtime", "python") == "python":
+        package = work / "app"
+        package.mkdir(exist_ok=True)
+        (package / "__init__.py").touch(exist_ok=True)
+
+
+def terminal_directory(work, raw_path):
+    if "\\" in raw_path or re.search(r"[\x00-\x1f]", raw_path):
+        raise HTTPException(422, "终端目录无效")
+    if raw_path.startswith("/workspace"):
+        suffix = raw_path.removeprefix("/workspace")
+        if suffix and not suffix.startswith("/"):
+            raise HTTPException(422, "终端目录无效")
+        raw_path = suffix.lstrip("/")
+    elif raw_path.startswith("/"):
+        raise HTTPException(422, "终端目录只能位于工作区内")
+    target = (work / raw_path).resolve()
+    if target != work and work not in target.parents:
+        raise HTTPException(422, "终端目录只能位于工作区内")
+    if not target.is_dir():
+        raise HTTPException(404, "目录不存在")
+    return target.relative_to(work).as_posix() if target != work else ""
+
+
+def run_terminal_container(work, task, command, cwd):
+    image = task.get("image", PYTHON_RUNNER_IMAGE if task.get("runtime", "python") == "python" else "node:22-slim")
+    name = f"tracelab-term-{uuid.uuid4().hex}"
+    docker_cmd = [
+        "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
+        "--user=65534:65534", "--tmpfs=/tmp:rw,nosuid,noexec,size=16m",
+        "--mount", f"type=bind,src={work},dst=/workspace,readonly",
+        "--workdir", f"/workspace/{cwd}" if cwd else "/workspace",
+        "-e", "PYTHONDONTWRITEBYTECODE=1", image, "sh", "-lc", command,
+    ]
+    try:
+        process = subprocess.Popen(docker_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    except OSError as exc:
+        raise HTTPException(503, "Docker 评测环境不可用") from exc
+
+    output = bytearray()
+    output_limited = threading.Event()
+
+    def read_output():
+        while True:
+            chunk = process.stdout.read(4096)
+            if not chunk:
+                break
+            remaining = TERMINAL_MAX_OUTPUT_BYTES - len(output)
+            output.extend(chunk[:remaining])
+            if len(chunk) >= remaining:
+                output_limited.set()
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                break
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        process.wait(timeout=TERMINAL_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            process.kill()
+            process.wait(timeout=2)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+    finally:
+        reader.join(timeout=2)
+        if timed_out or output_limited.is_set():
+            try:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    text = output.decode("utf-8", errors="replace")
+    if timed_out:
+        return {"cwd": cwd, "exit_code": 124, "status": "timeout", "output": text + "\n执行超时（10 秒）"}
+    if output_limited.is_set():
+        return {"cwd": cwd, "exit_code": 125, "status": "output_limit", "output": text + "\n输出过长，已截断"}
+    return {"cwd": cwd, "exit_code": process.returncode, "status": "finished", "output": text}
+
+
+@app.post("/api/sessions/{sid}/terminal")
+def terminal_command(sid: str, data: TerminalCommand, request: Request):
+    row, _ = authorize_session(request, sid)
+    require_active(row)
+    command = data.command.strip()
+    if not command or re.search(r"[\x00-\x1f]", command):
+        raise HTTPException(422, "请输入单行命令")
+    task = task_for(row["task_id"], row["task_version"])
+    files = json.loads(row["files"])
+    directories = json.loads(row["workspace_dirs"] or "[]")
+    with TERMINAL_LOCK:
+        if sid in TERMINAL_ACTIVE:
+            raise HTTPException(409, "当前已有命令正在执行")
+        if not TERMINAL_SLOTS.acquire(blocking=False):
+            raise HTTPException(429, "终端繁忙，请稍后重试")
+        TERMINAL_ACTIVE.add(sid)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tracelab-terminal-") as folder:
+            work = Path(folder).resolve()
+            materialize_terminal_workspace(work, task, files, directories)
+            cwd = terminal_directory(work, data.cwd)
+            if re.fullmatch(r"cd(?:\s+[^;&|]+)?", command):
+                try:
+                    parts = shlex.split(command)
+                except ValueError as exc:
+                    raise HTTPException(422, "目录命令格式无效") from exc
+                if len(parts) > 2:
+                    raise HTTPException(422, "目录命令格式无效")
+                destination = parts[1] if len(parts) == 2 else "/workspace"
+                next_path = f"{cwd}/{destination}".lstrip("/") if not destination.startswith("/") else destination
+                cwd = terminal_directory(work, next_path)
+                result = {"cwd": cwd, "exit_code": 0, "status": "finished", "output": ""}
+            else:
+                if not shutil.which("docker"):
+                    raise HTTPException(503, "Docker 评测环境不可用")
+                result = run_terminal_container(work, task, command, cwd)
+        with db() as conn:
+            event(conn, sid, "terminal_command", {"command": command, "cwd": data.cwd,
+                                                   "exit_code": result["exit_code"], "status": result["status"]})
+        return result
+    finally:
+        with TERMINAL_LOCK:
+            TERMINAL_ACTIVE.remove(sid)
+            TERMINAL_SLOTS.release()
 
 
 @app.get("/api/sessions/{sid}/test-queue")
