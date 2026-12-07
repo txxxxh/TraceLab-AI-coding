@@ -1,0 +1,197 @@
+/* Candidate workbench: activity bar, explorer, editor, output and secondary AI pane. */
+.ide-shell:not(.hidden) {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.ide-titlebar {
+  flex: 0 0 48px;
+  height: 48px;
+  min-height: 48px;
+  grid-template-columns: 180px minmax(0, 1fr) auto;
+  padding: 0 14px;
+  background: #181818;
+  border-bottom: 1px solid #2b2b2b;
+}
+.ide-exam-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ide-exam-title strong { font-size: 12px; font-weight: 600; }
+.ide-exam-title span { font-size: 10px; }
+
+.ide-body {
+  position: relative;
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: 46px 240px minmax(0, 1fr) minmax(260px, 300px);
+  height: auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.activity-bar, .explorer, .editor-pane, .agent-pane { height: 100%; min-height: 0; overflow: hidden; }
+.activity-bar { background: #181818; border-right: 1px solid #303030; }
+.activity-bar button {
+  width: 46px;
+  height: 48px;
+  border-left: 2px solid transparent;
+  color: #929292;
+  font-size: 22px;
+}
+.activity-bar button:hover { color: #f0f0f0; background: #242424; }
+.activity-bar button.active { color: #fff; border-left-color: #007acc; }
+
+.explorer { background: #202020; border-right: 1px solid #333; display: flex; flex-direction: column; }
+.explorer-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex: 0 0 42px;
+  padding: 14px 14px 7px;
+  color: #d2d2d2;
+  font-size: 12px;
+  letter-spacing: .2px;
+}
+.explorer-header span { color: #777; font-size: 9px; letter-spacing: 1.1px; }
+.explorer-actions { display: flex; gap: 4px; padding: 0 8px 10px; }
+.explorer-actions button {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 3px;
+  color: #d6d6d6;
+  background: #2b2b2b;
+  border: 1px solid #444;
+  border-radius: 3px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.explorer-actions button:hover:not(:disabled) { background: #383838; border-color: #5e5e5e; }
+.workspace-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 27px;
+  padding: 0 12px;
+  background: #252526;
+  color: #d3d3d3;
+  font-size: 10px;
+  letter-spacing: .5px;
+}
+.workspace-heading span { color: #aaa; }
+.workspace-heading small { margin-left: auto; color: #777; font-size: 10px; }
+.new-item-row { display: flex; align-items: center; gap: 5px; padding: 6px 7px; background: #252526; }
+.new-item-row span { width: 16px; color: #75beff; text-align: center; font-size: 13px; }
+.new-item-row input {
+  min-width: 0;
+  flex: 1;
+  padding: 5px 6px;
+  color: #fff;
+  background: #1e1e1e;
+  border: 1px solid #007acc;
+  border-radius: 2px;
+  outline: none;
+  font: 11px ui-monospace, Consolas, monospace;
+}
+.new-item-row button { padding: 0 4px; color: #aaa; background: none; border: 0; font-size: 17px; }
+.file-tree { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 5px 0; }
+.file-entry, .tree-folder { height: 29px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.file-entry:hover, .tree-folder:hover { background: #2c2c2c; }
+.tree-folder.selected { background: #2a2d30; }
+.file-entry.active { background: #37373d; }
+.file-icon.data { color: #b5cea8; }
+.explorer-hint { flex: 0 0 auto; margin: 0; padding: 7px 12px; color: #858585; border-top: 1px solid #303030; font-size: 10px; line-height: 1.4; }
+.task-brief { flex: 0 0 auto; padding: 11px 12px; }
+.task-brief strong { margin: 3px 0 6px; }
+
+.editor-pane { display: flex; flex-direction: column; min-width: 0; background: #1e1e1e; }
+.editor-tabs { flex: 0 0 36px; }
+.editor-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 26px;
+  min-width: 0;
+  padding: 0 14px;
+  color: #929292;
+  font-size: 10px;
+  border-bottom: 1px solid #292929;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.editor-breadcrumb span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.breadcrumb-separator { color: #5c5c5c; font-size: 15px; }
+.code-surface { flex: 1 1 auto; min-height: 80px; overflow: hidden; }
+.code-surface textarea { height: 100%; overflow: auto; }
+.editor-toolbar { flex: 0 0 43px; height: 43px; white-space: nowrap; overflow-x: auto; }
+.test-console { flex: 0 0 auto; max-height: min(220px, 28vh); overflow: hidden; }
+.test-console pre { overflow: auto; }
+.notes-panel { flex: 0 0 105px; height: 105px; overflow: hidden; }
+.notes-panel textarea { height: 64px; min-height: 64px; resize: none; overflow: auto; }
+.agent-pane { display: flex; flex-direction: column; min-width: 0; }
+.agent-chat { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+
+.workbench-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 15px;
+  flex: 0 0 24px;
+  height: 24px;
+  padding: 0 12px;
+  font-size: 10px;
+}
+.workbench-statusbar #workspaceStatus { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workbench-statusbar #modeIndicator { margin-left: auto; }
+
+.ide-shell.explorer-collapsed .explorer { display: none; }
+.ide-shell.explorer-collapsed .ide-body { grid-template-columns: 46px minmax(0, 1fr) minmax(260px, 300px); }
+.ide-shell.agent-collapsed .agent-pane { display: none; }
+.ide-shell.agent-collapsed .ide-body { grid-template-columns: 46px 240px minmax(0, 1fr); }
+.ide-shell.explorer-collapsed.agent-collapsed .ide-body { grid-template-columns: 46px minmax(0, 1fr); }
+
+@media (max-width: 1100px) {
+  .ide-body, .ide-shell.agent-collapsed .ide-body { grid-template-columns: 46px 225px minmax(0, 1fr); }
+  .ide-shell.explorer-collapsed .ide-body, .ide-shell.explorer-collapsed.agent-collapsed .ide-body { grid-template-columns: 46px minmax(0, 1fr); }
+  .agent-pane { display: none; }
+  .ide-shell.agent-open .agent-pane {
+    position: absolute;
+    z-index: 8;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    width: min(340px, 70vw);
+    box-shadow: -12px 0 28px #0008;
+  }
+  .ide-status #sessionLabel { display: none; }
+}
+
+@media (max-width: 700px) {
+  .ide-titlebar { grid-template-columns: 40px minmax(0, 1fr) auto; gap: 6px; padding: 0 7px; }
+  .ide-brand { width: 38px; overflow: hidden; white-space: nowrap; font-size: 0; }
+  .ide-brand span { font-size: 12px; margin-right: 0; }
+  .ide-exam-title { display: block; text-align: left; }
+  .ide-exam-title span, .ide-status #stateBadge { display: none; }
+  .ide-status { gap: 5px; }
+  .ide-status button { padding: 6px 7px; }
+  .ide-body, .ide-shell.agent-collapsed .ide-body,
+  .ide-shell.explorer-collapsed .ide-body,
+  .ide-shell.explorer-collapsed.agent-collapsed .ide-body { grid-template-columns: 42px minmax(0, 1fr); }
+  .activity-bar button { width: 42px; height: 46px; }
+  .explorer {
+    position: absolute;
+    z-index: 7;
+    top: 0;
+    left: 42px;
+    bottom: 0;
+    width: min(260px, calc(100vw - 76px));
+    box-shadow: 12px 0 28px #0008;
+  }
+  .editor-pane { grid-column: 2; }
+  .ide-shell.agent-open .agent-pane { width: min(340px, calc(100vw - 42px)); }
+  .editor-toolbar #testMiniState { display: none; }
+  .workbench-statusbar { gap: 8px; }
+  .workbench-statusbar #editorFoot { display: none; }
+}

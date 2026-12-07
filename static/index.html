@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
   <link rel="stylesheet" href="/static/accounts.css?v=20261104-1" />
+  <link rel="stylesheet" href="/static/candidate-workbench.css?v=20261207-1" />
 </head>
 <body>
   <section class="entry-screen" id="welcomeOverlay">
@@ -19,7 +20,7 @@
         <p class="section-kicker">编程考试</p><h1>进入考试</h1><p class="entry-copy">输入考官提供的考试码后，考试将立即开始计时。</p>
         <div class="logged-person"><span id="accountAvatar">候</span><div><small>当前考生</small><strong id="accountName">—</strong><em id="accountUsername">—</em></div></div>
         <label class="candidate-label" for="examCode">考试码</label><input class="candidate-input exam-code-input" id="examCode" maxlength="12" placeholder="例如 A1B2C3" autocomplete="one-time-code" />
-        <button class="start-btn" id="startSession">开始考试</button><p class="entry-help">进入后立即开始计时。</p>
+        <button class="start-btn" id="startSession">开始考试</button><p class="entry-help">进入后立即开始计时；左侧资源管理器可查看题目文件，并在源码目录中新建文件或文件夹。</p>
       </div>
       <div class="entry-card ended-card hidden" id="examEnded">
         <div class="ended-icon">✓</div>
@@ -38,17 +39,25 @@
       <div class="ide-status"><span id="sessionLabel">—</span><span class="timer" id="timer">60:00</span><span id="stateBadge">进行中</span><button id="submitBtn">提交考试</button></div>
     </header>
     <div class="ide-body">
-      <aside class="activity-bar"><button class="active" title="文件">▱</button><button id="showTask" title="题目">?</button><span></span><button id="newSession" title="退出">↪</button></aside>
-      <aside class="explorer"><div class="panel-title explorer-toolbar"><span>资源管理器</span><div><button id="newFolderBtn" type="button" title="新建文件夹">+ 文件夹</button><button id="newFileBtn" type="button" title="新建文件">+ 文件</button></div></div><div id="fileTree" class="file-tree"></div><div class="task-brief"><small>题目</small><strong id="taskBriefTitle">—</strong><button id="openTaskDetail">查看要求</button></div></aside>
+      <aside class="activity-bar" aria-label="工作区导航"><button class="active" id="toggleExplorer" type="button" title="显示或隐藏资源管理器" aria-label="显示或隐藏资源管理器" aria-controls="explorerPane" aria-expanded="true">▤</button><button id="showTask" type="button" title="查看题目" aria-label="查看题目">?</button><button id="toggleAgent" type="button" title="显示或隐藏 AI 助手" aria-label="显示或隐藏 AI 助手" aria-controls="agentPane" aria-expanded="true">✦</button><span></span><button id="newSession" type="button" title="退出考试" aria-label="退出考试">↪</button></aside>
+      <aside class="explorer" id="explorerPane" aria-label="资源管理器">
+        <div class="explorer-header"><strong>资源管理器</strong><span>EXPLORER</span></div>
+        <div class="explorer-actions"><button id="newFileBtn" type="button" title="在源码目录新建文件">＋ 新建文件</button><button id="newFolderBtn" type="button" title="在源码目录新建文件夹">▱ 新建文件夹</button></div>
+        <div class="workspace-heading"><span>▾</span><strong>EXAM WORKSPACE</strong><small id="workspaceFileCount">0</small></div>
+        <div class="new-item-row hidden" id="newItemRow"><span id="newItemIcon">＋</span><input id="newItemPath" type="text" aria-label="新文件或文件夹的路径" spellcheck="false" /><button id="cancelNewItem" type="button" aria-label="取消新建">×</button></div>
+        <div id="fileTree" class="file-tree"></div>
+        <p class="explorer-hint" id="workspaceHint">只能在源码目录中新建文件和文件夹</p>
+        <div class="task-brief"><small>当前题目</small><strong id="taskBriefTitle">—</strong><button id="openTaskDetail">查看要求</button></div>
+      </aside>
       <main class="editor-pane">
         <div class="editor-tabs"><div class="editor-tab active"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">—</span><i id="readOnlyFlag">可编辑</i></div><span id="saveState">已保存</span></div>
+        <div class="editor-breadcrumb"><span>EXAM WORKSPACE</span><span class="breadcrumb-separator">›</span><span id="fileBreadcrumb">—</span></div>
         <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
         <div class="editor-toolbar"><button id="runTestsBtn" class="primary-btn">运行测试</button><button id="viewDiffBtn">查看 Diff</button><button id="viewVersionsBtn">代码历史</button><span id="testMiniState">尚未执行测试</span></div>
         <div id="testConsole" class="test-console hidden"><div class="terminal-top"><span>测试输出</span><button id="closeConsole">关闭</button></div><div id="testSummary" class="terminal-summary">等待运行...</div><pre id="testOutput"></pre></div>
         <div class="notes-panel"><div><strong>分析记录</strong><span id="noteCount">0 字</span></div><textarea id="analysisNotes" rows="3" placeholder="记录你的分析、实验和验证结果"></textarea></div>
-        <div class="statusbar"><span id="editorFoot">UTF-8 · 自动保存</span><span id="modeIndicator">AI</span></div>
       </main>
-      <aside class="agent-pane">
+      <aside class="agent-pane" id="agentPane">
         <div class="agent-head"><div><strong>AI 助手</strong><span id="agentModeTag">—</span></div><button id="checkLLM">检测连接</button></div>
         <div class="agent-chat" id="agentChat"><div class="chat-start"><strong>AI 助手</strong><p>可用于解释代码、分析报错和讨论测试方法。</p></div></div>
         <div class="prompt-suggestions"><button data-prompt="帮我分析当前代码可能存在的问题，但先不要直接给出完整答案。">分析代码</button><button data-prompt="我应该如何设计边界测试？">测试建议</button></div>
@@ -56,6 +65,7 @@
         <div class="agent-connection"><span id="llmCheckResult">尚未检测连接</span></div>
       </aside>
     </div>
+    <div class="statusbar workbench-statusbar"><span id="workspaceStatus">EXAM WORKSPACE</span><span id="editorFoot">UTF-8 · 自动保存</span><span id="modeIndicator">AI</span></div>
   </div>
 
   <div class="dialog-overlay hidden" id="taskOverlay"><div class="task-dialog"><div><span id="taskRole">—</span><button id="closeTask">关闭</button></div><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><div id="taskRequirements" class="task-requirements"></div></div></div>
@@ -63,6 +73,6 @@
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><button id="closeVersions">关闭</button></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/app.js?v=20261122-1"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/app.js?v=20261207-1"></script>
 </body>
 </html>

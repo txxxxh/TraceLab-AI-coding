@@ -14,6 +14,7 @@ let testQueueMonitorToken = 0;
 let authUser = null;
 let serverSyncAt = 0;
 let deadlineRefreshBusy = false;
+let selectedFolder = null;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -82,6 +83,27 @@ function updateHeader() {
 }
 function countLines(){const editor=$('codeEditor'); const n=editor.value.split('\n').length;$('lineGutter').textContent=Array.from({length:n},(_,i)=>i+1).join('\n');}
 function setSaveState(message){ $('saveState').textContent=message; }
+function fileAppearance(path){
+  if(path.endsWith('.md'))return {label:'M',kind:'markdown'};
+  if(path.endsWith('.csv'))return {label:'CSV',kind:'data'};
+  if(/\.(js|json|ts)$/.test(path))return {label:'JS',kind:'javascript'};
+  return {label:'Py',kind:'python'};
+}
+function syncPaneButtons(){
+  const shell=$('ideShell');
+  const explorerOpen=!shell.classList.contains('explorer-collapsed');
+  const agentOpen=window.matchMedia('(max-width: 1100px)').matches
+    ? shell.classList.contains('agent-open') : !shell.classList.contains('agent-collapsed');
+  $('toggleExplorer').classList.toggle('active',explorerOpen);
+  $('toggleExplorer').setAttribute('aria-expanded',String(explorerOpen));
+  $('toggleAgent').classList.toggle('active',agentOpen);
+  $('toggleAgent').setAttribute('aria-expanded',String(agentOpen));
+}
+function resetWorkbench(){
+  $('ideShell').classList.remove('explorer-collapsed','agent-open','agent-collapsed');
+  selectedFolder=sourceRoot();
+  syncPaneButtons();
+}
 function renderTask(){
   if(!session||!session.task)return;
   $('taskTitle').textContent=session.task.title;
@@ -95,6 +117,8 @@ function renderFileTree(){
   if(!session)return;
   const files=session.files||{};
   const tree=$('fileTree');
+  $('workspaceFileCount').textContent=String(Object.keys(files).length);
+  $('workspaceHint').textContent=`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
   const root={folders:new Map(),files:[]};
   const folderPaths=new Set(session.directories||[]);
   Object.keys(files).forEach(path=>{
@@ -114,11 +138,13 @@ function renderFileTree(){
     parts.slice(0,-1).forEach(part=>node=node.folders.get(part));
     node.files.push(path);
   });
-  const fileEntry=path=>{const name=path.split('/').at(-1);const md=name.endsWith('.md');const js=/\.(js|json|ts)$/.test(name);const cls=md?'markdown':js?'javascript':'python';const icon=md?'M':js?'JS':'Py';const active=path===currentFile?' active':'';const depth=path.split('/').length-1;return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(name)}</button>`;};
-  const folderEntry=node=>`<div class="tree-node"><button class="tree-folder" style="padding-left:${12+(node.path.split('/').length-1)*12}px" data-folder="${escapeHTML(node.path)}"><span class="folder-caret">▾</span><span>${escapeHTML(node.path.split('/').at(-1))}</span></button><div class="tree-children">${[...node.folders.values()].map(folderEntry).join('')}${node.files.map(fileEntry).join('')}</div></div>`;
+  const fileEntry=path=>{const name=path.split('/').at(-1);const icon=fileAppearance(path);const active=path===currentFile?' active':'';const depth=path.split('/').length-1;return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${icon.kind}">${icon.label}</span>${escapeHTML(name)}</button>`;};
+  const folderEntry=node=>`<div class="tree-node"><button class="tree-folder${node.path===selectedFolder?' selected':''}" style="padding-left:${12+(node.path.split('/').length-1)*12}px" data-folder="${escapeHTML(node.path)}"><span class="folder-caret">▾</span><span>${escapeHTML(node.path.split('/').at(-1))}</span></button><div class="tree-children">${[...node.folders.values()].map(folderEntry).join('')}${node.files.map(fileEntry).join('')}</div></div>`;
   tree.innerHTML=`${root.files.map(fileEntry).join('')}${[...root.folders.values()].map(folderEntry).join('')}`;
   tree.querySelectorAll('.file-entry').forEach(el=>el.addEventListener('click',()=>changeFile(el.dataset.file)));
   tree.querySelectorAll('.tree-folder').forEach(button=>button.addEventListener('click',()=>{
+    selectedFolder=button.dataset.folder;
+    tree.querySelectorAll('.tree-folder').forEach(folder=>folder.classList.toggle('selected',folder===button));
     const children=button.nextElementSibling;const collapsed=children.classList.toggle('collapsed');
     button.querySelector('.folder-caret').textContent=collapsed?'▸':'▾';
   }));
@@ -139,9 +165,11 @@ function renderFile() {
   $('codeEditor').value=session.files[currentFile] || '';
   $('codeEditor').readOnly=!editable;
   $('fileTabTitle').textContent=currentFile.split('/').at(-1);
-  const md=currentFile.endsWith('.md');const js=/\.(js|json|ts)$/.test(currentFile);
-  $('fileTabIcon').textContent=md?'M':js?'JS':'Py';
-  $('fileTabIcon').className='file-icon '+(md?'markdown':js?'javascript':'python');
+  const md=currentFile.endsWith('.md');const icon=fileAppearance(currentFile);
+  $('fileTabIcon').textContent=icon.label;
+  $('fileTabIcon').className='file-icon '+icon.kind;
+  $('fileBreadcrumb').textContent=currentFile;
+  $('workspaceStatus').textContent=currentFile;
   $('readOnlyFlag').textContent=editable?'可编辑':'只读';
   $('editorFoot').textContent=editable?'UTF-8 · 自动保存':md?'Markdown · 只读':'UTF-8 · 只读';
   document.querySelectorAll('.file-entry').forEach(el=>el.classList.toggle('active',el.dataset.file===currentFile));
@@ -173,6 +201,7 @@ async function enterExam(){
     session=await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode})});
     localStorage.setItem('tracelabSession',session.id);
     currentFile=session.task.editable[0];lastSavedNotes=session.notes;
+    resetWorkbench();
     displayOverlay(false);renderTask();renderFileTree();renderFile();
     $('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
     updateMiniTest();drawChat();updateHeader();
@@ -180,29 +209,50 @@ async function enterExam(){
   }catch(e){notify(e.message);}finally{$('startSession').disabled=false;}
 }
 
-async function createWorkspaceFile(){
+function hideNewItem(){
+  $('newItemRow').classList.add('hidden');
+  $('newItemPath').value='';
+}
+function showNewItem(kind){
   if(!session||session.status!=='active')return;
-  const root=sourceRoot();const extension=session.task.runtime==='node'?'.js':'.py';
-  const path=prompt('输入新文件路径',`${root}/new_file${extension}`)?.trim();
+  const root=sourceRoot();
+  const parent=selectedFolder===root||selectedFolder?.startsWith(`${root}/`) ? selectedFolder : root;
+  const extension=session.task.runtime==='node'?'.js':'.py';
+  const name=kind==='file'?`new_file${extension}`:'new_folder';
+  $('newItemRow').dataset.kind=kind;
+  $('newItemIcon').textContent=kind==='file'?'＋':'▱';
+  $('newItemPath').value=`${parent}/${name}`;
+  $('newItemRow').classList.remove('hidden');
+  $('newItemPath').focus();
+  $('newItemPath').setSelectionRange(parent.length+1,$('newItemPath').value.length);
+}
+async function commitNewItem(){
+  const path=$('newItemPath').value.trim();
   if(!path)return;
+  if($('newItemRow').dataset.kind==='file')await createWorkspaceFile(path);
+  else await createWorkspaceFolder(path);
+}
+async function createWorkspaceFile(path){
+  if(!session||session.status!=='active')return;
   if(Object.prototype.hasOwnProperty.call(session.files,path)){notify('文件已存在');return;}
   try{
     await flushAll();
     const result=await api(`/sessions/${session.id}/file`,{method:'PUT',body:JSON.stringify({path,content:'',revision:session.revision})});
     session.files[path]='';session.directories=result.directories;session.revision=result.revision;
     saveLocalDraft();
+    hideNewItem();
     currentFile=path;lastSavedCode='';renderFileTree();renderFile();updateHeader();$('codeEditor').focus();
+    if(window.matchMedia('(max-width: 700px)').matches){$('ideShell').classList.add('explorer-collapsed');syncPaneButtons();}
   }catch(e){notify('新建文件失败：'+e.message);}
 }
 
-async function createWorkspaceFolder(){
+async function createWorkspaceFolder(path){
   if(!session||session.status!=='active')return;
-  const root=sourceRoot();const path=prompt('输入新文件夹路径',`${root}/new_folder`)?.trim();
-  if(!path)return;
   try{
     await flushAll();
     const result=await api(`/sessions/${session.id}/folders`,{method:'POST',body:JSON.stringify({path})});
-    session.directories=result.directories;session.revision=result.revision;saveLocalDraft();renderFileTree();
+    session.directories=result.directories;session.revision=result.revision;selectedFolder=path;
+    saveLocalDraft();hideNewItem();renderFileTree();
   }catch(e){notify('新建文件夹失败：'+e.message);}
 }
 function queueSave(promiseFn){ pending=pending.catch(()=>{}).then(promiseFn);return pending; }
@@ -242,6 +292,7 @@ async function flushAll(){await saveCode();await saveNotes();await pending;}
 async function changeFile(path){
   if(path===currentFile||!session)return;
   await flushAll();currentFile=path;renderFile();
+  if(window.matchMedia('(max-width: 700px)').matches){$('ideShell').classList.add('explorer-collapsed');syncPaneButtons();}
 }
 function showConsole(r){
   $('testConsole').classList.remove('hidden');
@@ -319,8 +370,24 @@ function setup(){
   });
   document.querySelectorAll('.prompt-suggestions button').forEach(x=>x.addEventListener('click',()=>{$('agentPrompt').value=x.dataset.prompt;$('agentPrompt').focus();}));
   $('startSession').addEventListener('click',enterExam);
-  $('newFolderBtn').addEventListener('click',createWorkspaceFolder);
-  $('newFileBtn').addEventListener('click',createWorkspaceFile);
+  $('newFolderBtn').addEventListener('click',()=>showNewItem('folder'));
+  $('newFileBtn').addEventListener('click',()=>showNewItem('file'));
+  $('cancelNewItem').addEventListener('click',hideNewItem);
+  $('newItemPath').addEventListener('keydown',event=>{
+    if(event.key==='Enter'){event.preventDefault();commitNewItem();}
+    if(event.key==='Escape'){event.preventDefault();hideNewItem();}
+  });
+  $('toggleExplorer').addEventListener('click',()=>{
+    $('ideShell').classList.toggle('explorer-collapsed');
+    syncPaneButtons();
+  });
+  $('toggleAgent').addEventListener('click',()=>{
+    const narrow=window.matchMedia('(max-width: 1100px)').matches;
+    $('ideShell').classList.toggle(narrow?'agent-open':'agent-collapsed');
+    $('ideShell').classList.remove(narrow?'agent-collapsed':'agent-open');
+    syncPaneButtons();
+  });
+  window.addEventListener('resize',syncPaneButtons);
   $('leaveEnded').addEventListener('click',()=>{localStorage.removeItem('tracelabSession');session=null;$('examEnded').classList.add('hidden');$('joinCard').classList.remove('hidden');$('examCode').value='';displayOverlay(true);});
   const showTask=()=>$('taskOverlay').classList.remove('hidden');$('showTask').addEventListener('click',showTask);$('openTaskDetail').addEventListener('click',showTask);$('closeTask').addEventListener('click',()=>$('taskOverlay').classList.add('hidden'));
   $('examCode').addEventListener('input',e=>{e.target.value=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'');});
@@ -347,6 +414,7 @@ async function boot(){
   try{const draft=JSON.parse(localStorage.getItem(draftKey())||'null');if(draft&&draft.revision===session.revision&&draft.at>serverSyncAt-86400000){session.files={...session.files,...draft.files};session.notes=draft.notes??session.notes;restored=true;notify('已恢复本机未同步草稿');}}catch(e){clearLocalDraft();}
   lastSavedNotes=restored?null:session.notes;
   if(!currentFile||!session.task.editable.includes(currentFile))currentFile=session.task.editable[0];
+  resetWorkbench();
   renderTask();renderFileTree();renderFile();$('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
   drawChat();updateMiniTest();updateHeader();if(restored)setTimeout(()=>{lastSavedCode=null;flushAll();},100);
 }
