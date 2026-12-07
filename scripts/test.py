@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,7 @@ def build_pytest_command(
     command.extend([f"--cov-report=term-missing"])
     command.extend([f"--cov-report=xml:{reports_dir / f'coverage-{report_prefix}.xml'}"])
     command.extend([f"--cov-report=html:{reports_dir / f'coverage-{report_prefix}'}"])
+    command.extend(["--basetemp", str(root / ".pytest_tmp_runner" / f"{report_prefix}-{os.getpid()}")])
     if not include_real_services:
         command.extend(["-m", "not real_service"])
     return command
@@ -62,6 +64,14 @@ def build_frontend_command(root: Path) -> list[str]:
     if not files:
         raise RuntimeError("No frontend test files found")
     return [node, "--test", *(str(path) for path in files)]
+
+
+def build_quick_pytest_command(root: Path, test_path: str, include_real_services: bool) -> list[str]:
+    command = [sys.executable, "-m", "pytest", "-q", test_path]
+    command.extend(["--basetemp", str(root / ".pytest_tmp_runner" / f"quick-{os.getpid()}")])
+    if not include_real_services:
+        command.extend(["-m", "not real_service"])
+    return command
 
 
 def run_steps(steps: Iterable[Step], run_step: Callable[[Step], int]) -> int:
@@ -115,7 +125,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("all", "unit", "integration", "frontend", "static", "quick"),
+        choices=("all", "backend", "unit", "integration", "frontend", "static", "quick"),
     )
     parser.add_argument("--include-real-services", action="store_true")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
@@ -130,6 +140,8 @@ def _make_steps(args: argparse.Namespace, root: Path, reports_dir: Path) -> list
     static = Step("static", [sys.executable, "-m", "compileall", "-q", "app.py", "tasks", "tests"])
     if args.command == "unit":
         return [unit]
+    if args.command == "backend":
+        return [unit, integration]
     if args.command == "integration":
         return [integration]
     if args.command == "frontend":
@@ -138,8 +150,8 @@ def _make_steps(args: argparse.Namespace, root: Path, reports_dir: Path) -> list
         return [static]
     if args.command == "quick":
         return [
-            Step("unit", [sys.executable, "-m", "pytest", "-q", "tests/unit", "-m", "not real_service"]),
-            Step("integration", [sys.executable, "-m", "pytest", "-q", "tests/integration", "-m", "not real_service"]),
+            Step("unit", build_quick_pytest_command(root, "tests/unit", include_real)),
+            Step("integration", build_quick_pytest_command(root, "tests/integration", include_real)),
             frontend,
         ]
     return [unit, integration, frontend, static]
