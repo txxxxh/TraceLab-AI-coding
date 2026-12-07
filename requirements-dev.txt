@@ -1,5 +1,8 @@
 -r requirements.txt
 
+# Imported directly by the Redis queue unit tests and fake-service contracts.
+redis>=5.2,<7
+
 pytest>=8,<9
 pytest-cov>=6,<7
 pytest-html>=4,<5
