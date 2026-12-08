@@ -30,6 +30,7 @@ def discover_frontend_tests(root: Path = ROOT) -> list[Path]:
 def report_paths(reports_dir: Path, prefix: str) -> set[Path]:
     return {
         reports_dir / f"junit-{prefix}.xml",
+        reports_dir / f"pytest-{prefix}-report.html",
         reports_dir / f"coverage-{prefix}.xml",
         reports_dir / f"coverage-{prefix}",
     }
@@ -46,6 +47,7 @@ def build_pytest_command(
     reports_dir = reports_dir or root / "reports"
     command = [sys.executable, "-m", "pytest", "-q", test_path]
     command.extend([f"--junitxml={reports_dir / f'junit-{report_prefix}.xml'}"])
+    command.extend([f"--html={reports_dir / f'pytest-{report_prefix}-report.html'}", "--self-contained-html"])
     command.extend([f"--cov=app", f"--cov=tasks"])
     command.extend([f"--cov-report=term-missing"])
     command.extend([f"--cov-report=xml:{reports_dir / f'coverage-{report_prefix}.xml'}"])

@@ -90,10 +90,9 @@ The application startup script remains separate from test execution.
 
 Reports are written to `reports/` and ignored by Git.
 
-- `pytest-report.html` and `junit.xml` contain the full backend run.
-- `coverage.xml` and `coverage/` contain full backend coverage.
 - `junit-unit.xml`, `coverage-unit.xml`, and `coverage-unit/` identify unit coverage.
 - `junit-integration.xml`, `coverage-integration.xml`, and `coverage-integration/` identify integration coverage.
+- `pytest-unit-report.html` and `pytest-integration-report.html` contain the layer-specific HTML reports.
 - `frontend-tap.txt` contains the Node test output.
 
 If one layer fails, later independent layers still run. The final command exits non-zero when a layer fails, times out, or cannot start. Reports created before a failure remain available.

@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .pytest_tmp/
 .pytest_tmp_runner/
+.pytest_tmp_runner*/
 .coverage
 .env
 .DS_Store

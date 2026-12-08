@@ -61,6 +61,7 @@ def test_report_paths_are_owned_by_each_step(tmp_path):
 
     assert reports == {
         tmp_path / "reports" / "junit-unit.xml",
+        tmp_path / "reports" / "pytest-unit-report.html",
         tmp_path / "reports" / "coverage-unit.xml",
         tmp_path / "reports" / "coverage-unit",
     }
