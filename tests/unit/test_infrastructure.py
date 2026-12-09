@@ -7,6 +7,7 @@ endpoints, the health check, and the container-based isolated test runner
 
 from __future__ import annotations
 
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -144,7 +145,9 @@ def test_isolated_tests_runs_python_container_and_parses_summary(isolated_app, m
     )
     result = isolated_app.isolated_tests(task, files)
     assert result["status"] == "passed"
-    assert (result["passed"], result["total"]) == (3, 3)
+    assert (result["visible_passed"], result["visible_total"]) == (3, 3)
+    assert (result["hidden_passed"], result["hidden_total"]) == (3, 3)
+    assert (result["passed"], result["total"]) == (6, 6)
 
 
 def test_isolated_tests_runs_node_container(isolated_app, monkeypatch):
@@ -157,7 +160,9 @@ def test_isolated_tests_runs_node_container(isolated_app, monkeypatch):
     )
     result = isolated_app.isolated_tests(task, files)
     assert result["status"] == "passed"
-    assert (result["passed"], result["total"]) == (2, 2)
+    assert (result["visible_passed"], result["visible_total"]) == (2, 2)
+    assert (result["hidden_passed"], result["hidden_total"]) == (2, 2)
+    assert (result["passed"], result["total"]) == (4, 4)
 
 
 def test_isolated_tests_reports_timeout(isolated_app, monkeypatch):
@@ -170,5 +175,45 @@ def test_isolated_tests_reports_timeout(isolated_app, monkeypatch):
 
     monkeypatch.setattr(isolated_app.subprocess, "run", timeout_run)
     result = isolated_app.isolated_tests(task, files)
-    assert result["status"] == "timeout"
-    assert (result["passed"], result["total"]) == (0, 10)
+    assert result["status"] == "runner_error"
+    assert (result["passed"], result["total"]) == (0, 0)
+
+
+def test_isolated_runner_receives_candidate_created_modules(isolated_app, monkeypatch):
+    task = isolated_app.get_task("backend-decimal-fix")
+    files = dict(task["starter"])
+    files["app/pricing.py"] = "def calculate_total(prices, discount_percent=0):\n    return '0.00'\n"
+    files["app/helpers/money.py"] = "def cents(value):\n    return round(value * 100)\n"
+    seen = {}
+
+    def fake_run(command, **kwargs):
+        mount = command[command.index("--mount") + 1]
+        workspace = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+        seen["helper"] = (workspace / "app/helpers/money.py").read_text(encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.001s\n", stderr="")
+
+    monkeypatch.setattr(isolated_app.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(isolated_app.subprocess, "run", fake_run)
+    result = isolated_app.isolated_tests(task, files)
+    assert result["status"] == "passed"
+    assert seen["helper"].startswith("def cents")
+
+
+def test_cpp_runner_uses_executable_tmpfs_and_parses_native_results(isolated_app, monkeypatch):
+    captured = {}
+
+    class Completed:
+        returncode = 0
+        stdout = "TRACELAB_RESULT 3 3\n"
+        stderr = ""
+
+    monkeypatch.setattr(isolated_app.shutil, "which", lambda command: "/usr/bin/docker")
+    monkeypatch.setattr(
+        isolated_app.subprocess, "run",
+        lambda command, **kwargs: captured.setdefault("command", command) and Completed(),
+    )
+    task = get_task("backend-cpp-unique")
+    result = isolated_app.isolated_tests(task, task["starter"])
+    assert result["status"] == "passed" and result["passed"] == result["total"] == 6
+    assert "--tmpfs=/tmp:rw,nosuid,size=16m" in captured["command"]
+    assert "g++" in captured["command"][-1]

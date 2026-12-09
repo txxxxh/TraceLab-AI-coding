@@ -39,7 +39,7 @@ def isolated_app():
             for name in (
                 "DATABASE_URL", "REDIS_URL", "APP_SECRET", "AUTH_SECURE_COOKIE",
                 "TEST_MAX_CONCURRENT", "TEST_MAX_QUEUED", "TEST_QUEUE_TIMEOUT",
-                "PYTHON_RUNNER_IMAGE", "LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL",
+                "PYTHON_RUNNER_IMAGE", "GCC_RUNNER_IMAGE", "LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL",
             ):
                 env.delenv(name, raising=False)
             with patch("dotenv.load_dotenv", return_value=False):

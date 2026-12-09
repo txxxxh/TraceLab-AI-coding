@@ -1,13 +1,14 @@
 """Check that the bundled factor question is solvable with its stated rules."""
 
+from __future__ import annotations
+
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import textwrap
+from pathlib import Path
 
-from app import validate_task_definition
 from tasks.quant_factor_mining import TASK
 
 
@@ -78,8 +79,8 @@ REFERENCE = textwrap.dedent('''
 ''')
 
 
-def test_quant_task_validates_and_reference_passes_bundled_tests():
-    assert validate_task_definition(TASK)["id"] == "quant-factor-mining"
+def test_quant_task_validates_and_reference_passes_bundled_tests(isolated_app):
+    assert isolated_app.validate_task_definition(TASK)["id"] == "quant-factor-mining"
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         for name, content in TASK["starter"].items():

@@ -14,14 +14,17 @@ from fastapi import HTTPException
 from tasks import ROLE_TYPE_PREF, TASKS, public_task, recommend_tasks
 
 
-@pytest.mark.parametrize(("source", "entry", "status", "summary"), [
-    ("def calculate_total(\n", "calculate_total", "syntax_error", "\u8bed\u6cd5\u9519\u8bef"),
-    ("print('hi')", "calculate_total", "structural", "\u627e\u4e0d\u5230 calculate_total"),
-    ("class LRUCache: pass", "LRUCache", "structural", "\u68c0\u67e5\u901a\u8fc7"),
-    ("def two_sum(a, b): pass", "calculate_total", "structural", "\u627e\u4e0d\u5230 calculate_total"),
+@pytest.mark.parametrize(("source", "entry", "runtime", "status", "summary"), [
+    ("def calculate_total(\n", "calculate_total", "python", "syntax_error", "\u8bed\u6cd5\u9519\u8bef"),
+    ("print('hi')", "calculate_total", "python", "structural", "\u627e\u4e0d\u5230 calculate_total"),
+    ("class LRUCache: pass", "LRUCache", "python", "structural", "\u68c0\u67e5\u901a\u8fc7"),
+    ("def two_sum(a, b): pass", "calculate_total", "python", "structural", "\u627e\u4e0d\u5230 calculate_total"),
+    ("long long sum_array(const int *v, size_t n) { return 0; }", "sum_array", "c", "structural", "\u68c0\u67e5\u901a\u8fc7"),
+    ("int main(void) { return 0; }", "sum_array", "c", "structural", "\u627e\u4e0d\u5230"),
+    ("std::vector<int> stable_unique(const std::vector<int>& v) { return v; }", "stable_unique", "cpp", "structural", "\u68c0\u67e5\u901a\u8fc7"),
 ])
-def test_structural_check(isolated_app, source, entry, status, summary):
-    result = isolated_app.structural_check(source, entry)
+def test_structural_check(isolated_app, source, entry, runtime, status, summary):
+    result = isolated_app.structural_check(source, entry, runtime)
     assert result["status"] == status
     assert summary in result["summary"]
     assert result["passed"] is result["total"] is None
@@ -35,34 +38,66 @@ def test_structural_check_does_not_execute_top_level_code(isolated_app):
     assert "\u68c0\u67e5\u901a\u8fc7" in result["summary"]
 
 
-@pytest.mark.parametrize(("passed", "result_score", "subtotal"), [(8, 32, 82), (10, 40, 90)])
-def test_score_logic(isolated_app, passed, result_score, subtotal):
+@pytest.mark.parametrize(
+    ("visible_passed", "hidden_passed", "result_score", "result_visible", "result_hidden", "subtotal"),
+    [
+        (4, 4, 40, 20, 20, 75),
+        (4, 6, 50, 20, 30, 85),
+    ],
+)
+def test_score_logic(isolated_app, visible_passed, hidden_passed, result_score, result_visible, result_hidden, subtotal):
+    total_passed = visible_passed + hidden_passed
     events = [
-        {"id": 1, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 3, "total": 10}},
         {"id": 2, "type": "code_edited", "detail": {}},
         {"id": 3, "type": "agent_prompt", "detail": {"mode": "live"}},
         {"id": 4, "type": "agent_reply", "detail": {"mode": "live"}},
-        {"id": 5, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 5, "type": "tests_ran", "detail": {"passed": total_passed, "total": 10}},
     ]
-    score = isolated_app.score_session(events, {"passed": passed, "total": 10},
-                                       "this note is long enough and explains the root cause")
+    result = {
+        "passed": total_passed, "total": 10,
+        "visible_passed": visible_passed, "visible_total": 4,
+        "hidden_passed": hidden_passed, "hidden_total": 6,
+    }
+    score = isolated_app.score_session(
+        events, result, "this note explains the root cause", {"checklist": ["a", "b"]},
+    )
     assert score["result"] == result_score
-    assert score["process"] == 30
-    assert score["agent"] == 20
+    assert score["result_visible"] == result_visible
+    assert score["result_hidden"] == result_hidden
+    assert score["process"] == 20
+    assert score["agent"] == 15
     assert score["quality"] is None
     assert score["auto_subtotal"] == subtotal
-    assert score["max_auto"] == 90
+    assert score["max_auto"] == 85
+    assert score["framework_auto_max"] == 85
+    assert score["checklist"] == ["a", "b"]
+
+
+def test_score_result_marks_stale_final_code_as_untested(isolated_app):
+    events = [
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 10, "total": 10}},
+        {"id": 2, "type": "code_edited", "detail": {}},
+    ]
+    result = {
+        "passed": 10, "total": 10,
+        "visible_passed": 4, "visible_total": 4,
+        "hidden_passed": 6, "hidden_total": 6,
+    }
+    score = isolated_app.score_session(events, result, "", {"checklist": []})
+    assert score["result"] is None
+    assert "未运行测试" in score["result_note"]
 
 
 def test_simulated_agent_does_not_award_ai_score(isolated_app):
     score = isolated_app.score_session(
         [{"id": 1, "type": "agent_prompt", "detail": {"mode": "demo"}},
          {"id": 2, "type": "agent_reply", "detail": {"mode": "demo"}}],
-        {"status": "structural", "passed": None, "total": None}, "",
+        {"status": "structural", "passed": None, "total": None}, "", {"checklist": []},
     )
     assert score["agent"] is None
     assert score["result"] is None
-    assert score["max_auto"] == 30
+    assert score["max_auto"] == 20
     assert score["process"] == score["auto_subtotal"] == 0
 
 
