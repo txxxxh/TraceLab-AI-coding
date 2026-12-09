@@ -520,3 +520,37 @@ def test_docker_queue_rejects_duplicate_session():
             assert getattr(exc, "status_code", None) == 409
     finally:
         queue.release("same-session")
+
+
+def test_candidate_terminal_uses_visible_snapshot_and_stays_in_workspace(monkeypatch):
+    import app as server
+
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/helpers/example.py", "content": "print('candidate file')\n",
+    })
+    assert created.status_code == 200
+
+    seen = {}
+
+    def fake_container(work, task, command, cwd):
+        seen["command"] = command
+        seen["cwd"] = cwd
+        seen["helper"] = (work / "app/helpers/example.py").read_text(encoding="utf-8")
+        seen["hidden"] = (work / "tests/test_hidden.py").exists()
+        return {"cwd": cwd, "exit_code": 0, "status": "finished", "output": "example.py\n"}
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(server, "run_terminal_container", fake_container)
+
+    changed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd app"})
+    assert changed.status_code == 200 and changed.json()["cwd"] == "app"
+    listed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "app/helpers"})
+    assert listed.status_code == 200 and listed.json()["output"] == "example.py\n"
+    assert seen == {"command": "ls", "cwd": "app/helpers", "helper": "print('candidate file')\n", "hidden": False}
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd ../../", "cwd": "app"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "../"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "pwd\nls"}).status_code == 422
+    assert examiner_client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls"}).status_code == 403
+    assert any(item["type"] == "terminal_command" for item in client.get(f"/api/sessions/{sid}").json()["events"])
