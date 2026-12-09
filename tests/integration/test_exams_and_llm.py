@@ -98,7 +98,7 @@ def test_qwen_live_api_mocked_and_key_is_not_exposed(monkeypatch, candidate_clie
         })
 
     original_async_client = httpx.AsyncClient
-    monkeypatch.setattr(server.httpx, "AsyncClient", lambda *a, **kw: original_async_client(*a, transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda *a, **kw: original_async_client(*a, transport=httpx.MockTransport(handler), **{**kw, "trust_env": False}))
     sid = client.post("/api/sessions").json()["id"]
     status = client.get(f"/api/sessions/{sid}").json()
     assert status["agent_mode"] == "live"
@@ -124,7 +124,7 @@ def test_qwen_401_reports_guidance_without_key(monkeypatch, candidate_client, is
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
     real_async_client = httpx.AsyncClient
     monkeypatch.setattr(server.httpx, "AsyncClient", lambda *a, **kw: real_async_client(*a,
-        transport=httpx.MockTransport(lambda req: httpx.Response(401, text="SECRET sk-test-secret-never-publish")), **kw))
+        transport=httpx.MockTransport(lambda req: httpx.Response(401, text="SECRET sk-test-secret-never-publish")), **{**kw, "trust_env": False}))
     response = client.post('/api/llm/check')
     assert response.status_code == 502
     assert '401' in response.json()['detail']
@@ -267,4 +267,85 @@ def test_c_and_cpp_tasks_use_isolated_gcc_runner(candidate_client, isolated_app)
     assert "hidden_tests" not in c_task and "hidden_tests" not in cpp_task
     dockerfile = Path(__file__).parents[2] / "runners" / "gcc" / "Dockerfile"
     assert "gcc:14" in dockerfile.read_text(encoding="utf-8")
+
+
+def test_examiner_candidates_list_and_test_queue_status(candidate_client, examiner_client):
+    client = candidate_client["client"]
+    examiner = examiner_client["client"]
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+
+    queue_state = client.get(f"/api/sessions/{sid}/test-queue")
+    assert queue_state.status_code == 200
+    assert queue_state.json()["state"] == "idle"
+
+    assert client.get("/api/candidates").status_code == 403
+    candidates = examiner.get("/api/candidates")
+    assert candidates.status_code == 200
+    record = next(item for item in candidates.json() if item["username"] == candidate_client["account"]["username"])
+    assert record["attended"] is True
+    assert record["exam_count"] >= 1
+
+
+def test_exam_window_validation_assignment_and_control_actions(
+    candidate_client, second_candidate_client, examiner_client,
+):
+    client = candidate_client["client"]
+    other = second_candidate_client["client"]
+    examiner = examiner_client["client"]
+
+    # 结束时间早于开始时间 & 无效考生 ID
+    assert examiner.post("/api/exams", json={
+        "task_id": "backend-decimal-fix",
+        "valid_from": "2030-05-02T00:00:00+00:00",
+        "valid_until": "2030-05-01T00:00:00+00:00",
+    }).status_code == 422
+    assert examiner.post("/api/exams", json={
+        "task_id": "backend-decimal-fix",
+        "candidate_user_ids": ["nonexistent-user-id"],
+    }).status_code == 422
+
+    # 未开始窗口 -> 403
+    future_exam = examiner.post("/api/exams", json={
+        "task_id": "backend-decimal-fix",
+        "valid_from": "2099-01-01T00:00:00+00:00",
+    }).json()
+    assert client.get(f"/api/exams/{future_exam['exam_code']}/preview").status_code == 403
+    assert client.post("/api/exams/join", json={"exam_code": future_exam["exam_code"]}).status_code == 403
+
+    # 已过期窗口 -> 410
+    expired_exam = examiner.post("/api/exams", json={
+        "task_id": "backend-decimal-fix",
+        "valid_until": "2020-01-01T00:00:00+00:00",
+    }).json()
+    assert client.get(f"/api/exams/{expired_exam['exam_code']}/preview").status_code == 410
+    assert client.post("/api/exams/join", json={"exam_code": expired_exam["exam_code"]}).status_code == 410
+
+    # 撤销考试码 -> 410
+    revokable = examiner.post("/api/exams", json={"task_id": "backend-decimal-fix"}).json()
+    assert examiner.post(f"/api/exams/{revokable['id']}/control", json={"action": "revoke"}).status_code == 200
+    assert client.get(f"/api/exams/{revokable['exam_code']}/preview").status_code == 410
+    assert client.post("/api/exams/join", json={"exam_code": revokable["exam_code"]}).status_code == 410
+
+    # 指定考生隔离 + 延时 + 强制交卷 + 未提交不可评分
+    me_id = client.get("/api/auth/me").json()["id"]
+    assigned = examiner.post("/api/exams", json={
+        "task_id": "backend-decimal-fix", "candidate_user_ids": [me_id], "duration_minutes": 30,
+    }).json()
+    assert other.get(f"/api/exams/{assigned['exam_code']}/preview").status_code == 403
+    assert other.post("/api/exams/join", json={"exam_code": assigned["exam_code"]}).status_code == 403
+
+    joined = client.post("/api/exams/join", json={"exam_code": assigned["exam_code"]}).json()
+    sid = joined["id"]
+    assert examiner.post(f"/api/sessions/{sid}/grade", json={"quality": 10, "comment": "early"}).status_code == 409
+
+    extended_active = examiner.post(f"/api/exams/{sid}/control", json={"action": "extend", "minutes": 10})
+    assert extended_active.status_code == 200
+    assert examiner.post(f"/api/exams/{sid}/control", json={"action": "pause"}).status_code == 200
+    extended_paused = examiner.post(f"/api/exams/{sid}/control", json={"action": "extend", "minutes": 5})
+    assert extended_paused.status_code == 200
+    ended = examiner.post(f"/api/exams/{sid}/control", json={"action": "end"})
+    assert ended.status_code == 200
+    assert ended.json()["status"] == "submitted"
+    assert ended.json()["submission"]["reason"] == "examiner_ended"
 

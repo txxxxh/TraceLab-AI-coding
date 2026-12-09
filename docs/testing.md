@@ -1,6 +1,6 @@
 # Testing Guide
 
-TraceLab uses three automated test layers. The same Python entry point runs on Windows, Linux, and macOS.
+TraceLab uses four automated test layers. The same Python entry point runs on Windows, Linux, and macOS. See [test-report.md](test-report.md) for the latest recorded test results, coverage breakdown, and performance metrics.
 
 ## Requirements
 
@@ -44,10 +44,18 @@ python scripts/test.py unit
 
 ### Integration tests
 
-Integration tests in `tests/integration/` cover FastAPI routes, authentication, CSRF, database state, session lifecycle, exam flows, and mocked LLM behavior.
+Integration tests in `tests/integration/` cover FastAPI routes, authentication, CSRF, database state, session lifecycle, exam flows, question bank versioning, candidate records, and mocked LLM behavior.
 
 ```text
 python scripts/test.py integration
+```
+
+### Performance tests
+
+Performance tests in `tests/performance/` (marked with `performance`) verify core API read latency SLAs, end-to-end session lifecycle latency, multi-candidate concurrent join/save stability, test queue concurrency throughput, and pure-Python scoring/structural check throughput.
+
+```text
+python scripts/test.py performance
 ```
 
 ### Frontend automation tests
@@ -56,6 +64,7 @@ Frontend tests in `tests/frontend/` use Node's built-in `node:test` runner. They
 
 ```text
 python scripts/test.py frontend
+npm run test:coverage
 ```
 
 Automation describes how tests are executed. Unit, integration, and frontend tests describe what is under test.
@@ -65,18 +74,22 @@ Automation describes how tests are executed. Unit, integration, and frontend tes
 ```text
 python scripts/test.py all
 python scripts/test.py backend
+python scripts/test.py coverage
+python scripts/test.py performance
 python scripts/test.py quick
 python scripts/test.py static
 ```
 
-`all` runs unit, integration, frontend, and Python compilation checks. `backend` runs the two Python layers. `quick` runs unit, integration, and frontend tests without coverage or HTML reports. `static` runs `python -m compileall -q app.py tasks tests`.
+`all` runs unit, integration, performance, frontend, and Python compilation checks. `backend` runs the three Python layers (unit, integration, performance). `coverage` runs the combined unit + integration + smoke suite with the 80% coverage gate (`--cov-fail-under=80`), matching CI. `quick` runs unit, integration, and frontend tests without coverage or HTML reports. `static` runs `python -m compileall -q app.py tasks tests`.
 
-The PowerShell compatibility wrapper provides the existing Windows switches.
+The PowerShell compatibility wrapper automatically prefers `.venv\Scripts\python.exe` when present and provides Windows switches:
 
 ```text
 .\run_tests.ps1
 .\run_tests.ps1 -BackendOnly
 .\run_tests.ps1 -FrontendOnly
+.\run_tests.ps1 -PerformanceOnly
+.\run_tests.ps1 -Coverage
 .\run_tests.ps1 -Quick
 ```
 
@@ -92,6 +105,8 @@ Reports are written to `reports/` and ignored by Git.
 
 - `junit-unit.xml`, `coverage-unit.xml`, and `coverage-unit/` identify unit coverage.
 - `junit-integration.xml`, `coverage-integration.xml`, and `coverage-integration/` identify integration coverage.
+- `junit-performance.xml` and `pytest-performance-report.html` contain the performance suite report.
+- `junit-combined.xml`, `coverage-combined.xml`, `coverage-combined/`, and `pytest-combined-report.html` contain the combined coverage gate report.
 - `pytest-unit-report.html` and `pytest-integration-report.html` contain the layer-specific HTML reports.
 - `frontend-tap.txt` contains the Node test output.
 
@@ -119,7 +134,8 @@ Register real-service tests with the `real_service` pytest marker. Default comma
 
 ## CI
 
-GitLab CI (`.gitlab-ci.yml`) triggers on `main` branch pushes and Merge Request pipelines, running two parallel jobs in the `test` stage:
+GitLab CI (`.gitlab-ci.yml`) triggers on `main` branch pushes and Merge Request pipelines, running three parallel jobs in the `test` stage:
 
-- `backend-test` (`python:3.12`): runs `compileall` plus the full `pytest` suite (`-m "not real_service"`) with an 80% coverage threshold, uploading `reports/` (JUnit XML, HTML report, and Cobertura/HTML coverage) as artifacts.
-- `frontend-test` (`node:22`): runs `npm test` and uploads `reports/frontend-tap.txt` as an artifact.
+- `backend-test` (`python:3.12`): runs `compileall` plus the functional/unit `pytest` suite (`-m "not real_service and not performance"`) with an 80% coverage threshold, uploading `reports/` (JUnit XML, HTML report, and Cobertura/HTML coverage) as artifacts.
+- `performance-test` (`python:3.12`): runs `tests/performance` (`-m "not real_service"`) and uploads JUnit/HTML reports as artifacts.
+- `frontend-test` (`node:22`): runs `npm test` (TAP artifact `reports/frontend-tap.txt`) and `npm run test:coverage`.

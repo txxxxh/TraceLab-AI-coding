@@ -217,3 +217,47 @@ def test_cpp_runner_uses_executable_tmpfs_and_parses_native_results(isolated_app
     assert result["status"] == "passed" and result["passed"] == result["total"] == 6
     assert "--tmpfs=/tmp:rw,nosuid,size=16m" in captured["command"]
     assert "g++" in captured["command"][-1]
+
+
+class _FakePipe:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    def read(self, _size=-1):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _FakePopen:
+    def __init__(self, chunks, returncode=0, timeout=False):
+        self.stdout = _FakePipe(chunks)
+        self.returncode = returncode
+        self._timeout = timeout
+        self.killed = False
+
+    def wait(self, timeout=None):
+        if self._timeout and not self.killed:
+            raise subprocess.TimeoutExpired("docker", timeout or 10)
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+
+def test_run_terminal_container_handles_success_timeout_and_output_limit(isolated_app, tmp_path, monkeypatch):
+    task = get_task("backend-decimal-fix")
+    cleaned = []
+    monkeypatch.setattr(isolated_app.subprocess, "run", lambda cmd, **kw: cleaned.append(cmd))
+
+    monkeypatch.setattr(isolated_app.subprocess, "Popen", lambda cmd, **kw: _FakePopen([b"ok\n"], returncode=0))
+    ok = isolated_app.run_terminal_container(tmp_path, task, "echo ok", "")
+    assert ok == {"cwd": "", "exit_code": 0, "status": "finished", "output": "ok\n"}
+
+    monkeypatch.setattr(isolated_app.subprocess, "Popen", lambda cmd, **kw: _FakePopen([b"partial"], timeout=True))
+    timed = isolated_app.run_terminal_container(tmp_path, task, "sleep 30", "app")
+    assert timed["status"] == "timeout" and timed["exit_code"] == 124
+    assert any("rm" in cmd for cmd in cleaned)
+
+    big_chunk = b"x" * (isolated_app.TERMINAL_MAX_OUTPUT_BYTES + 100)
+    monkeypatch.setattr(isolated_app.subprocess, "Popen", lambda cmd, **kw: _FakePopen([big_chunk], returncode=0))
+    limited = isolated_app.run_terminal_container(tmp_path, task, "yes", "")
+    assert limited["status"] == "output_limit" and limited["exit_code"] == 125

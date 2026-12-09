@@ -4,6 +4,7 @@
   "private": true,
   "description": "TraceLab AI Coding Exam platform — frontend unit tests",
   "scripts": {
-    "test": "node --test --test-reporter=tap tests/frontend/*.test.mjs"
+    "test": "node --test --test-reporter=tap tests/frontend/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage tests/frontend/*.test.mjs"
   }
 }

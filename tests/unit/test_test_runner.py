@@ -65,3 +65,25 @@ def test_report_paths_are_owned_by_each_step(tmp_path):
         tmp_path / "reports" / "coverage-unit.xml",
         tmp_path / "reports" / "coverage-unit",
     }
+
+
+def test_builds_performance_and_coverage_commands(tmp_path):
+    perf_cmd = runner.build_pytest_command(
+        tmp_path,
+        test_path="tests/performance",
+        report_prefix="performance",
+        include_real_services=False,
+        with_coverage=False,
+    )
+    assert "tests/performance" in perf_cmd
+    assert "--cov=app" not in perf_cmd
+
+    cov_cmd = runner.build_pytest_command(
+        tmp_path,
+        test_path="tests",
+        report_prefix="combined",
+        include_real_services=False,
+        with_coverage=True,
+        fail_under=80,
+    )
+    assert "--cov-fail-under=80" in cov_cmd

@@ -16,6 +16,15 @@ def test_auth_errors_and_role_isolation(candidate_client, examiner_client, isola
     assert client.get("/examiner", follow_redirects=False).headers["location"] == "/"
     assert client.get("/api/sessions").status_code == 403
     assert examiner.post("/api/sessions").status_code == 403
+    # HTML 页面路由与登录重定向
+    assert guest.get("/login").status_code == 200
+    assert guest.get("/", follow_redirects=False).headers["location"] == "/login"
+    assert guest.get("/examiner", follow_redirects=False).headers["location"] == "/login"
+    assert client.get("/").status_code == 200
+    assert client.get("/login", follow_redirects=False).headers["location"] == "/"
+    assert examiner.get("/examiner").status_code == 200
+    assert examiner.get("/", follow_redirects=False).headers["location"] == "/examiner"
+    assert examiner.get("/login", follow_redirects=False).headers["location"] == "/examiner"
 
 
 def test_csrf_rejects_authenticated_mutation_without_token(candidate_client, isolated_app):

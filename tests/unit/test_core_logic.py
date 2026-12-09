@@ -289,13 +289,115 @@ def test_llm_provider_errors_redact_response_and_key(isolated_app, monkeypatch):
         return httpx.Response(401, text=f"provider diagnostic: {secret}")
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
-                        client(transport=httpx.MockTransport(reject), **kwargs))
+                        client(transport=httpx.MockTransport(reject), **{**kwargs, "trust_env": False}))
     with pytest.raises(HTTPException) as error:
         asyncio.run(isolated_app.call_qwen([]))
     assert error.value.status_code == 502
     assert "401" in error.value.detail
     assert secret not in error.value.detail
     assert "provider diagnostic" not in error.value.detail
+
+
+def test_llm_network_timeout_and_connect_error_redact_key(isolated_app, monkeypatch):
+    secret = "fake-timeout-secret"
+    monkeypatch.setenv("LLM_API_KEY", secret)
+    client = httpx.AsyncClient
+
+    def timeout_handler(request):
+        raise httpx.ReadTimeout(f"timed out for {secret}", request=request)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
+                        client(transport=httpx.MockTransport(timeout_handler), **{**kwargs, "trust_env": False}))
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(isolated_app.call_qwen([]))
+    assert error.value.status_code == 504
+    assert secret not in error.value.detail
+
+    def connect_error_handler(request):
+        raise httpx.ConnectError(f"failed for {secret}", request=request)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
+                        client(transport=httpx.MockTransport(connect_error_handler), **{**kwargs, "trust_env": False}))
+    with pytest.raises(HTTPException) as conn_error:
+        asyncio.run(isolated_app.call_qwen([]))
+    assert conn_error.value.status_code == 502
+    assert secret not in conn_error.value.detail
+
+
+def _valid_task_payload(isolated_app, **overrides):
+    base = {
+        "id": "custom-sample-task",
+        "title": "Sample Task",
+        "role": "后端工程师",
+        "level": "中级",
+        "type": "bug-fix",
+        "duration_minutes": 45,
+        "order": 10,
+        "tags": ["python"],
+        "description": "Fix the bug.",
+        "checklist": ["edge cases"],
+        "starter": {"app/main.py": "def solve(x):\n    return x\n"},
+        "editable": ["app/main.py"],
+        "entry": {"file": "app/main.py", "function": "solve"},
+        "hidden_tests": "import unittest\n",
+        "runtime": "python",
+        "image": isolated_app.PYTHON_RUNNER_IMAGE,
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize(("overrides", "expected_id"), [
+    ({"id": "Invalid_ID"}, None),
+    ({"id": "other-task-id"}, "custom-sample-task"),
+    ({"title": "   "}, None),
+    ({"type": "unknown-type"}, None),
+    ({"duration_minutes": 2}, None),
+    ({"order": True}, None),
+    ({"tags": [123]}, None),
+    ({"starter": {}}, None),
+    ({"starter": {"../escape.py": "x"}}, None),
+    ({"editable": ["missing.py"]}, None),
+    ({"entry": {"file": "app/main.py", "function": "1bad"}}, None),
+    ({"hidden_tests": ""}, None),
+    ({"runtime": "rust"}, None),
+    ({"image": "evil/image:latest"}, None),
+    ({"test_command": ["rm", "-rf", "/"]}, None),
+    ({"hidden_test_path": "app/main.py"}, None),
+])
+def test_validate_task_definition_rejects_invalid_payloads(isolated_app, overrides, expected_id):
+    payload = _valid_task_payload(isolated_app, **overrides)
+    with pytest.raises(HTTPException) as error:
+        isolated_app.validate_task_definition(payload, expected_id=expected_id)
+    assert error.value.status_code == 422
+
+
+def test_validate_task_definition_supports_and_validates_cpp_runtime(isolated_app):
+    valid_cpp = _valid_task_payload(
+        isolated_app,
+        id="custom-cpp-task",
+        starter={"src/sol.cpp": "int solve() { return 0; }\n"},
+        editable=["src/sol.cpp"],
+        entry={"file": "src/sol.cpp", "function": "solve"},
+        runtime="cpp",
+        image=isolated_app.GCC_RUNNER_IMAGE,
+        test_command=["sh", "-c", "g++ src/sol.cpp -o /tmp/a && /tmp/a"],
+        hidden_test_command=["sh", "-c", "g++ tests/hidden.cpp -o /tmp/b && /tmp/b"],
+        test_count_per_suite=3,
+    )
+    validated = isolated_app.validate_task_definition(valid_cpp)
+    assert validated["runtime"] == "cpp"
+    assert validated["hidden_test_path"] == "tests/hidden.cpp"
+
+    bad_cmd = {**valid_cpp, "test_command": ["bash", "-c", "true"]}
+    with pytest.raises(HTTPException) as err1:
+        isolated_app.validate_task_definition(bad_cmd)
+    assert err1.value.status_code == 422
+
+    bad_count = {**valid_cpp, "test_count_per_suite": 0}
+    with pytest.raises(HTTPException) as err2:
+        isolated_app.validate_task_definition(bad_count)
+    assert err2.value.status_code == 422
 
 
 def test_setup_db_migrates_legacy_exam_code_index_and_preserves_data(isolated_app, tmp_path, monkeypatch):
