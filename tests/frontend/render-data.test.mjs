@@ -94,16 +94,19 @@ test('renderDiff classifies added/removed/meta/context lines and escapes', () =>
   assert.equal(renderDiff(''), '尚未修改代码');
 });
 
-test('renderReport shows integrity warning and score cards', () => {
+test('renderReport shows integrity warning, checklist, and updated rubric score cards', () => {
   const session = {
+    status: 'submitted',
     candidate_name: '李<四>',
     audit_integrity: false,
     submission_integrity: true,
+    manual_grade_integrity: true,
     submission: {
       at: '2026-01-01T00:02:00Z',
       score: {
-        result: 32, process: 20, agent: null, quality: null,
-        auto_subtotal: 52, max_auto: 90, remark: '备注 <提示>',
+        result: 40, process: 20, agent: null, quality: null,
+        auto_subtotal: 60, max_auto: 85, remark: '备注 <提示>',
+        checklist: ['边界条件 <check>'],
       },
     },
   };
@@ -111,8 +114,36 @@ test('renderReport shows integrity warning and score cards', () => {
   assert.ok(html.includes('李&lt;四&gt;'));
   assert.ok(html.includes('integrity-warning'));
   assert.ok(html.includes('备注 &lt;提示&gt;'));
-  assert.ok(html.includes('32<span> / 40</span>'));
-  assert.ok(html.includes('待评<span> / 10</span>'));
+  assert.ok(html.includes('边界条件 &lt;check&gt;'));
+  assert.ok(html.includes('40<span> / 50</span>'));
+  assert.ok(html.includes('待评<span> / 15</span>'));
+  assert.ok(html.includes('gradeSubmit'));
+  assert.ok(html.includes('保存评分'));
+});
+
+test('renderReport renders graded total and flags manual grade integrity failure', () => {
+  const session = {
+    status: 'submitted',
+    candidate_name: '赵',
+    audit_integrity: true,
+    submission_integrity: true,
+    manual_grade_integrity: false,
+    submission: {
+      at: '2026-01-01T00:02:00Z',
+      score: {
+        result: 45, process: 20, agent: 15, quality: 12,
+        auto_subtotal: 80, max_auto: 85, total: 92,
+        quality_comment: '代码<规范>', quality_grader: '考官A',
+        remark: '', checklist: [],
+      },
+    },
+  };
+  const html = renderReport(session);
+  assert.ok(html.includes('integrity-warning'));
+  assert.ok(html.includes('92<small> / 100</small>'));
+  assert.ok(html.includes('12<span> / 15</span>'));
+  assert.ok(html.includes('代码&lt;规范&gt;'));
+  assert.ok(html.includes('更新评分'));
 });
 
 test('renderReport shows empty state when no submission', () => {
@@ -127,7 +158,7 @@ test('renderReport omits warning when integrity passes', () => {
     submission_integrity: true,
     submission: {
       at: '2026-01-01T00:02:00Z',
-      score: { result: null, process: 0, agent: null, quality: null, auto_subtotal: 0, max_auto: 30, remark: '' },
+      score: { result: null, process: 0, agent: null, quality: null, auto_subtotal: 0, max_auto: 20, remark: '' },
     },
   };
   const html = renderReport(session);
