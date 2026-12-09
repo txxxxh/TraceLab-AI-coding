@@ -119,4 +119,7 @@ Register real-service tests with the `real_service` pytest marker. Default comma
 
 ## CI
 
-CI runs the same `python scripts/test.py all` command on Ubuntu and Windows with Python 3.12 and Node 22. Each job uploads `reports/` even when tests fail.
+GitLab CI (`.gitlab-ci.yml`) triggers on `main` branch pushes and Merge Request pipelines, running two parallel jobs in the `test` stage:
+
+- `backend-test` (`python:3.12`): runs `compileall` plus the full `pytest` suite (`-m "not real_service"`) with an 80% coverage threshold, uploading `reports/` (JUnit XML, HTML report, and Cobertura/HTML coverage) as artifacts.
+- `frontend-test` (`node:22`): runs `npm test` and uploads `reports/frontend-tap.txt` as an artifact.
