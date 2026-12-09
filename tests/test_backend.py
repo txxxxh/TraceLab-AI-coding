@@ -176,28 +176,65 @@ def test_syntax_check_never_executes_code():
 
 def test_score_logic():
     events = [
-        {"id": 1, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 3, "total": 10}},
         {"id": 2, "type": "code_edited", "detail": {}},
         {"id": 3, "type": "agent_prompt", "detail": {"mode": "live"}},
         {"id": 4, "type": "agent_reply", "detail": {"mode": "live"}},
-        {"id": 5, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 5, "type": "tests_ran", "detail": {"passed": 8, "total": 10}},
     ]
-    score = score_session(events, {"passed": 8, "total": 10}, "this note is long enough and explains the root cause")
-    assert score["result"] == 32
-    assert score["process"] == 30
-    assert score["agent"] == 20
-    assert score["auto_subtotal"] == 82
-    assert score["max_auto"] == 90
+    result = {"passed": 8, "total": 10, "visible_passed": 4, "visible_total": 4,
+              "hidden_passed": 4, "hidden_total": 6}
+    score = score_session(events, result, "this note explains the root cause", {"checklist": ["a", "b"]})
+    assert score["result"] == 40            # 公开 20 + 隐藏 20
+    assert score["result_visible"] == 20
+    assert score["result_hidden"] == 20
+    assert score["process"] == 20           # 分析/复现/验证/收敛 各 5
+    assert score["agent"] == 15             # 调用/验证/收敛 各 5
+    assert score["quality"] is None
+    assert score["auto_subtotal"] == 75
+    assert score["max_auto"] == 85
+    assert score["framework_auto_max"] == 85
+    assert score["checklist"] == ["a", "b"]
+
+
+def test_score_result_marks_stale_final_code_as_untested():
+    # 最后一次编辑发生在最后一次测试之后：最终代码未被测试，正确性应判"待测"而非误判。
+    events = [
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 10, "total": 10}},
+        {"id": 2, "type": "code_edited", "detail": {}},
+    ]
+    result = {"passed": 10, "total": 10, "visible_passed": 4, "visible_total": 4,
+              "hidden_passed": 6, "hidden_total": 6}
+    score = score_session(events, result, "", {"checklist": []})
+    assert score["result"] is None
+    assert "未运行测试" in score["result_note"]
 
 
 def test_simulated_agent_does_not_award_ai_score():
     score = score_session(
         [{"id":1,"type":"agent_prompt","detail":{"mode":"demo"}},
          {"id":2,"type":"agent_reply","detail":{"mode":"demo"}}],
-        {"status":"structural", "passed":None, "total":None}, "")
+        {"status":"structural", "passed":None, "total":None}, "", {"checklist": []})
     assert score["agent"] is None
     assert score["result"] is None
-    assert score["max_auto"] == 30
+    assert score["max_auto"] == 20
+
+
+def test_manual_grade_flow_and_integrity():
+    created = client.post("/api/sessions").json()
+    sid = created["id"]
+    client.post(f"/api/sessions/{sid}/submit")
+    before = examiner_client.get(f"/api/sessions/{sid}").json()
+    assert before["submission"]["score"]["quality"] is None
+    graded = examiner_client.post(f"/api/sessions/{sid}/grade", json={"quality": 12, "comment": "边界处理完整"})
+    assert graded.status_code == 200
+    score = graded.json()["submission"]["score"]
+    assert score["quality"] == 12
+    assert score["quality_comment"] == "边界处理完整"
+    assert score["total"] == round(score["auto_subtotal"] + 12, 1)
+    assert graded.json()["manual_grade_integrity"] is True
+    # 越界评分应被拒绝
+    assert examiner_client.post(f"/api/sessions/{sid}/grade", json={"quality": 16, "comment": ""}).status_code == 422
 
 
 def test_qwen_live_api_mocked_and_key_is_not_exposed(monkeypatch):
