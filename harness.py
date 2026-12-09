@@ -1,6 +1,6 @@
 """Self-owned coding harness: structured model actions executed in an isolated workspace."""
 from __future__ import annotations
-import difflib, json, os, subprocess, sys, threading, time, uuid
+import difflib, json, os, shutil, subprocess, threading, time, uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -29,7 +29,9 @@ class HarnessEvent:
 class ModelController(Protocol):
     def next_action(self,context,history): ...
 class WorkspaceTools:
-    def __init__(self,root,stop_event=None): self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True); self.stop_event=stop_event or threading.Event()
+    def __init__(self,root,stop_event=None,image=None):
+        self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True); self.stop_event=stop_event or threading.Event()
+        self.image=image or os.environ.get("PYTHON_RUNNER_IMAGE") or "python:3.12-slim"
     def _path(self,value):
         if not isinstance(value,str) or not value.strip(): raise ValueError('path is required')
         path=(self.root/value).resolve()
@@ -48,22 +50,48 @@ class WorkspaceTools:
     def run_command(self,command,timeout=30,max_output=12000):
         if not isinstance(command,list) or not command or not all(isinstance(x,str) for x in command): raise ValueError('command must be a non-empty list of strings')
         if self.stop_event.is_set(): raise InterruptedError('run aborted')
-        kwargs={'cwd':self.root,'stdout':subprocess.PIPE,'stderr':subprocess.PIPE,'text':True,'encoding':'utf-8','errors':'replace'}
-        if os.name=='nt': kwargs['creationflags']=subprocess.CREATE_NEW_PROCESS_GROUP
-        process=subprocess.Popen(command,**kwargs); started=time.monotonic()
-        while process.poll() is None:
-            if self.stop_event.is_set(): process.kill(); process.wait(); raise InterruptedError('run aborted')
-            if time.monotonic()-started>=timeout: process.kill(); out,err=process.communicate(); return {'command':command,'exit_code':None,'timed_out':True,'stdout':out[-max_output:],'stderr':err[-max_output:]}
-            time.sleep(.05)
-        out,err=process.communicate(); return {'command':command,'exit_code':process.returncode,'timed_out':False,'stdout':out[-max_output:],'stderr':err[-max_output:]}
+        if not shutil.which('docker'):
+            # 安全底线：不可信命令绝不回退到宿主机执行。
+            return {'command':command,'exit_code':None,'timed_out':False,'sandbox':False,
+                    'stdout':'','stderr':'Docker 不可用，出于安全原因未在宿主机执行命令。'}
+        self.root.chmod(0o755)  # 容器内非特权 uid 需要目录可遍历
+        name=f"tracelab-harness-{uuid.uuid4().hex}"
+        cmd=["docker","run","--rm","--name",name,"--pull=never","--network=none",
+             "--read-only","--cap-drop=ALL","--security-opt=no-new-privileges",
+             "--memory=128m","--memory-swap=128m","--cpus=0.5","--pids-limit=64",
+             "--user=65534:65534","--tmpfs=/tmp:rw,nosuid,noexec,size=16m",
+             "--mount",f"type=bind,src={self.root},dst=/workspace,readonly",
+             "--workdir","/workspace","-e","PYTHONDONTWRITEBYTECODE=1",
+             self.image,*command]
+        process=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',errors='replace')
+        output={}
+        def _drain():
+            out,err=process.communicate(); output['stdout']=out; output['stderr']=err
+        reader=threading.Thread(target=_drain,daemon=True); reader.start()
+        started=time.monotonic()
+        try:
+            while reader.is_alive():
+                if self.stop_event.is_set(): self._kill_container(name); raise InterruptedError('run aborted')
+                if time.monotonic()-started>=timeout:
+                    self._kill_container(name); reader.join(timeout=2)
+                    out=output.get('stdout',''); err=output.get('stderr','')
+                    return {'command':command,'exit_code':None,'timed_out':True,'sandbox':True,'stdout':out[-max_output:],'stderr':err[-max_output:]}
+                time.sleep(.02)
+        except InterruptedError:
+            reader.join(timeout=2); raise
+        out=output.get('stdout',''); err=output.get('stderr','')
+        return {'command':command,'exit_code':process.returncode,'timed_out':False,'sandbox':True,'stdout':out[-max_output:],'stderr':err[-max_output:]}
+    def _kill_container(self,name):
+        try: subprocess.run(["docker","rm","-f",name],capture_output=True,timeout=5,check=False)
+        except (OSError,subprocess.TimeoutExpired): pass
 class ScriptedModelController:
     def __init__(self,actions): self.actions=list(actions); self.index=0
     def next_action(self,context,history):
         if self.index>=len(self.actions): return {'action':'finish_task','arguments':{'summary':'script completed'}}
         value=self.actions[self.index]; self.index+=1; return value
 class HarnessRunner:
-    def __init__(self,workspace,controller,*,task='',max_steps=20,command_timeout=30,test_command=None,max_errors=3):
-        self.run_id=str(uuid.uuid4()); self.workspace=Path(workspace); self.controller=controller; self.task=task; self.max_steps=max_steps; self.command_timeout=command_timeout; self.test_command=test_command or [sys.executable,'-m','pytest','-q']; self.max_errors=max_errors; self.status=RunStatus.CREATED; self.error=None; self.result=None; self.events=[]; self._lock=threading.RLock(); self._stop_event=threading.Event(); self.tools=WorkspaceTools(self.workspace,self._stop_event)
+    def __init__(self,workspace,controller,*,task='',max_steps=20,command_timeout=30,test_command=None,max_errors=3,image=None):
+        self.run_id=str(uuid.uuid4()); self.workspace=Path(workspace); self.controller=controller; self.task=task; self.max_steps=max_steps; self.command_timeout=command_timeout; self.test_command=test_command or ["python","-m","pytest","-q"]; self.max_errors=max_errors; self.status=RunStatus.CREATED; self.error=None; self.result=None; self.score=None; self.finished_at=None; self.events=[]; self._lock=threading.RLock(); self._stop_event=threading.Event(); self.tools=WorkspaceTools(self.workspace,self._stop_event,image=image)
     def emit(self,kind,detail):
         with self._lock: self.events.append(HarnessEvent(len(self.events)+1,kind,detail))
     def abort(self):
@@ -71,6 +99,11 @@ class HarnessRunner:
             if self.status in TERMINAL_STATES:return False
             self._stop_event.set(); self.emit('abort_requested',{}); return True
     def context(self): return {'task':self.task,'workspace':str(self.workspace),'files':self.tools.list_files()['files']}
+    def snapshot(self):
+        with self._lock:
+            return {"run_id":self.run_id,"status":self.status.value,"error":self.error,
+                    "result":self.result,"score":self.score,
+                    "events":[{"sequence":e.sequence,"type":e.type,"detail":e.detail,"at":e.at} for e in self.events]}
     def execute(self,a):
         x=a.arguments
         if a.name=='list_files':return self.tools.list_files(x.get('limit',100))

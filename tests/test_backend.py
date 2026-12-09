@@ -364,3 +364,43 @@ def test_docker_queue_rejects_duplicate_session():
             assert getattr(exc, "status_code", None) == 409
     finally:
         queue.release("same-session")
+
+
+def test_qwen_controller_parse_action():
+    import app as app_module
+    ctrl = app_module.QwenModelController
+    assert ctrl._parse_action('{"action":"list_files","arguments":{}}')["action"] == "list_files"
+    raw = '好的，下一步：\n```json\n{"action":"finish_task","arguments":{"summary":"完成"}}\n```'
+    assert ctrl._parse_action(raw) == {"action": "finish_task", "arguments": {"summary": "完成"}}
+    try:
+        ctrl._parse_action("没有 JSON")
+        assert False, "非法输出应当抛 ValueError"
+    except ValueError:
+        pass
+
+
+def test_qwen_controller_next_action_calls_model(monkeypatch):
+    import app as app_module
+    monkeypatch.setattr(app_module, "agent_mode", lambda: "live")
+    captured = {}
+
+    async def fake_call_qwen(messages, max_tokens=900):
+        captured["messages"] = messages
+        return '```json\n{"action":"finish_task","arguments":{"summary":"done"}}\n```', {}
+
+    monkeypatch.setattr(app_module, "call_qwen", fake_call_qwen)
+    ctrl = app_module.QwenModelController(readme="实现 sum_array")
+    action = ctrl.next_action({"task": "数组求和", "files": ["src/sum.c"]}, [])
+    assert action == {"action": "finish_task", "arguments": {"summary": "done"}}
+    assert "数组求和" in captured["messages"][1]["content"]
+    assert "实现 sum_array" in captured["messages"][1]["content"]
+
+
+def test_harness_runtime_config_defaults_and_node():
+    import app as app_module
+    img, cmd = app_module._harness_runtime_config({"runtime": "python"})
+    assert img == app_module.PYTHON_RUNNER_IMAGE
+    assert "unittest" in cmd
+    img2, cmd2 = app_module._harness_runtime_config({"runtime": "node", "image": "node:22-slim", "test_command": ["node", "--test"]})
+    assert img2 == "node:22-slim"
+    assert cmd2 == ["node", "--test"]
