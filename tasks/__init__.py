@@ -44,13 +44,14 @@ def public_task(task):
     return {k: v for k, v in task.items() if k != "hidden_tests"}
 
 
-def recommend_tasks(role):
+def recommend_tasks(role, task_list=None):
     """按岗位严格筛选，再按题型偏好排序。"""
+    task_list = TASKS if task_list is None else task_list
     if not role:
-        return [{"task": public_task(t), "score": 0, "reason": ""} for t in TASKS]
+        return [{"task": public_task(t), "score": 0, "reason": ""} for t in task_list]
     pref = ROLE_TYPE_PREF.get(role, {})
     scored = []
-    for t in TASKS:
+    for t in task_list:
         if t["role"] != role:
             continue
         score = 10

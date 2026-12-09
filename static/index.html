@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/style.css?v=20261104-2" />
   <link rel="stylesheet" href="/static/candidate-completion.css?v=20261104-3" />
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
   <link rel="stylesheet" href="/static/accounts.css?v=20261104-1" />
 </head>
 <body>
@@ -15,19 +16,10 @@
     <header class="entry-header"><div class="entry-brand"><span>T</span> TraceLab</div><div class="entry-account"><select class="locale-select" data-locale-select aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option></select><span><b id="currentUserName">—</b><small id="currentUsername">候选人端</small></span><button id="showHistory">考试记录</button><button id="logoutBtn">退出</button></div></header>
     <main class="entry-main">
       <div class="entry-card" id="joinCard">
-        <p class="section-kicker">编程考试</p><h1>进入考试</h1><p class="entry-copy">确认当前登录身份，并填写考官提供的考试码。</p>
+        <p class="section-kicker">编程考试</p><h1>进入考试</h1><p class="entry-copy">输入考官提供的考试码后，考试将立即开始计时。</p>
         <div class="logged-person"><span id="accountAvatar">候</span><div><small>当前考生</small><strong id="accountName">—</strong><em id="accountUsername">—</em></div></div>
         <label class="candidate-label" for="examCode">考试码</label><input class="candidate-input exam-code-input" id="examCode" maxlength="12" placeholder="例如 A1B2C3" autocomplete="one-time-code" />
-        <button class="start-btn" id="startSession">查看考试</button><p class="entry-help">考试将在你确认信息并点击开始后计时。</p>
-      </div>
-      <div class="entry-card preview-card hidden" id="examPreview">
-        <div class="preview-heading"><div><p class="section-kicker">信息确认</p><h1>待开始考试</h1></div><span class="pending-badge"><b id="previewPending">1</b> 场待考试</span></div>
-        <div class="person-row"><span class="person-avatar" id="previewAvatar">候</span><div><small>候选人</small><strong id="previewName">—</strong></div><button id="backToJoin">修改</button></div>
-        <div class="exam-summary">
-          <div class="summary-main"><small id="previewRole">岗位</small><h2 id="previewTitle">—</h2><p id="previewDesc">—</p></div>
-          <dl><div><dt>考试时长</dt><dd id="previewDuration">—</dd></div><div><dt>AI 使用</dt><dd id="previewAI">—</dd></div><div><dt>难度</dt><dd id="previewLevel">—</dd></div><div><dt>考试码</dt><dd id="previewCode">—</dd></div></dl>
-        </div>
-        <div class="preview-actions"><button class="secondary-btn" id="cancelPreview">返回</button><button class="start-btn" id="confirmStart">开始考试</button></div>
+        <button class="start-btn" id="startSession">开始考试</button><p class="entry-help">进入后立即开始计时。</p>
       </div>
       <div class="entry-card ended-card hidden" id="examEnded">
         <div class="ended-icon">✓</div>
@@ -47,7 +39,7 @@
     </header>
     <div class="ide-body">
       <aside class="activity-bar"><button class="active" title="文件">▱</button><button id="showTask" title="题目">?</button><span></span><button id="newSession" title="退出">↪</button></aside>
-      <aside class="explorer"><div class="panel-title">资源管理器</div><div id="fileTree" class="file-tree"></div><div class="task-brief"><small>题目</small><strong id="taskBriefTitle">—</strong><button id="openTaskDetail">查看要求</button></div></aside>
+      <aside class="explorer"><div class="panel-title explorer-toolbar"><span>资源管理器</span><div><button id="newFolderBtn" type="button" title="新建文件夹">+ 文件夹</button><button id="newFileBtn" type="button" title="新建文件">+ 文件</button></div></div><div id="fileTree" class="file-tree"></div><div class="task-brief"><small>题目</small><strong id="taskBriefTitle">—</strong><button id="openTaskDetail">查看要求</button></div></aside>
       <main class="editor-pane">
         <div class="editor-tabs"><div class="editor-tab active"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">—</span><i id="readOnlyFlag">可编辑</i></div><span id="saveState">已保存</span></div>
         <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
@@ -71,6 +63,6 @@
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><button id="closeVersions">关闭</button></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/app.js?v=20261105-1"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/app.js?v=20261122-1"></script>
 </body>
 </html>

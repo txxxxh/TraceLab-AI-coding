@@ -62,6 +62,55 @@ def test_lifecycle_and_events():
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "x"}).status_code == 409
 
 
+def test_candidate_workspace_can_create_nested_files_and_folders():
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    folder = client.post(f"/api/sessions/{sid}/folders", json={"path": "app/utils"})
+    assert folder.status_code == 200
+    assert folder.json()["directories"] == ["app/utils"]
+
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/utils/money.py", "content": "def cents(value):\n    return round(value * 100)\n",
+        "revision": folder.json()["revision"],
+    })
+    assert created.status_code == 200
+    assert created.json()["directories"] == ["app/utils"]
+    latest = client.get(f"/api/sessions/{sid}").json()
+    assert latest["files"]["app/utils/money.py"].startswith("def cents")
+    assert "app/utils" in latest["directories"]
+
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/../README.md", "content": "bad",
+    }).status_code == 422
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "README.md", "content": "overwrite",
+    }).status_code == 403
+    assert client.post(f"/api/sessions/{sid}/folders", json={"path": "tests/escape"}).status_code == 422
+
+
+def test_isolated_runner_receives_candidate_created_modules(monkeypatch):
+    from types import SimpleNamespace
+    import app as server
+
+    task = server.get_task("backend-decimal-fix")
+    files = dict(task["starter"])
+    files["app/pricing.py"] = "def calculate_total(prices, discount_percent=0):\n    return '0.00'\n"
+    files["app/helpers/money.py"] = "def cents(value):\n    return round(value * 100)\n"
+    seen = {}
+
+    def fake_run(command, **kwargs):
+        mount = command[command.index("--mount") + 1]
+        workspace = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+        seen["helper"] = (workspace / "app/helpers/money.py").read_text(encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.001s\n", stderr="")
+
+    monkeypatch.setattr(server.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    result = isolated_tests(task, files)
+    assert result["status"] == "passed"
+    assert seen["helper"].startswith("def cents")
+
+
 def test_examiner_lists_named_sessions_and_reads_live_state():
     created = client.post("/api/sessions", json={"candidate_name": "张同学"})
     assert created.status_code == 200
@@ -304,13 +353,58 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
 
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) == 17
+    assert len(tasks) >= 17
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
         assert t.get("title")
         assert t.get("type") in ("bug-fix", "feature", "algorithm")
+
+
+def test_examiner_can_version_and_archive_question_bank_tasks():
+    assert examiner_client.get("/question-bank").status_code == 200
+    assert client.get("/question-bank").status_code == 403
+    assert client.get("/api/admin/tasks").status_code == 403
+
+    source = next(task for task in examiner_client.get("/api/admin/tasks").json()
+                  if task["id"] == "backend-decimal-fix")
+    definition = {key: value for key, value in source.items() if key != "active"}
+    definition["id"] = "test-versioned-task"
+    definition["title"] = "Version one"
+    created = examiner_client.post("/api/admin/tasks", json=definition)
+    assert created.status_code == 200
+    assert created.json()["version"] == 1
+
+    first_exam = examiner_client.post("/api/exams", json={
+        "task_id": definition["id"], "task_version": 1, "max_attempts": 2,
+    }).json()
+    updated = {**definition, "title": "Version two"}
+    updated["hidden_tests"] = definition["hidden_tests"] + "\n# version two"
+    saved = examiner_client.put(f"/api/admin/tasks/{definition['id']}", json=updated)
+    assert saved.status_code == 200
+    assert saved.json()["version"] == 2
+    assert examiner_client.put(f"/api/admin/tasks/{definition['id']}", json=updated).status_code == 409
+
+    old_exam = examiner_client.get(f"/api/sessions/{first_exam['id']}").json()
+    assert old_exam["task"]["title"] == "Version one"
+    assert old_exam["task_version"] == 1
+    joined = client.post("/api/exams/join", json={"exam_code": first_exam["exam_code"]})
+    assert joined.status_code == 200
+    assert joined.json()["task"]["title"] == "Version one"
+    assert joined.json()["task_version"] == 1
+
+    current = next(task for task in client.get("/api/tasks").json()
+                   if task["id"] == definition["id"])
+    assert current["title"] == "Version two"
+    assert current["version"] == 2
+    assert "hidden_tests" not in current
+
+    archived = examiner_client.post(f"/api/admin/tasks/{definition['id']}/archive")
+    assert archived.status_code == 200
+    assert definition["id"] not in {task["id"] for task in client.get("/api/tasks").json()}
+    assert client.get(f"/api/sessions/{joined.json()['id']}").json()["task"]["title"] == "Version one"
+    assert examiner_client.post("/api/exams", json={"task_id": definition["id"]}).status_code == 404
 
 
 def test_tasks_filter_by_role():
