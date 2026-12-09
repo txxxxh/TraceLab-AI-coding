@@ -477,7 +477,7 @@ def repo_path(sid):
 
 def git_run(sid, *args, check=True):
     result = subprocess.run(["git", *args], cwd=repo_path(sid), capture_output=True,
-                            text=True, timeout=10, check=False,
+                            text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
                             env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
     if check and result.returncode:
         raise RuntimeError(result.stderr.strip() or "Git operation failed")
