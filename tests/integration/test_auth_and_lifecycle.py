@@ -98,3 +98,67 @@ def test_p0_optimistic_revision_and_backup(candidate_client, examiner_client):
     backup = examiner.post("/api/admin/backup")
     assert backup.status_code == 200 and backup.json()["bytes"] > 0
 
+
+def test_candidate_workspace_can_create_nested_files_and_folders(candidate_client):
+    client = candidate_client["client"]
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    folder = client.post(f"/api/sessions/{sid}/folders", json={"path": "app/utils"})
+    assert folder.status_code == 200
+    assert folder.json()["directories"] == ["app/utils"]
+
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/utils/money.py", "content": "def cents(value):\n    return round(value * 100)\n",
+        "revision": folder.json()["revision"],
+    })
+    assert created.status_code == 200
+    assert created.json()["directories"] == ["app/utils"]
+    latest = client.get(f"/api/sessions/{sid}").json()
+    assert latest["files"]["app/utils/money.py"].startswith("def cents")
+    assert "app/utils" in latest["directories"]
+
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/../README.md", "content": "bad",
+    }).status_code == 422
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "README.md", "content": "overwrite",
+    }).status_code == 403
+    assert client.post(f"/api/sessions/{sid}/folders", json={"path": "tests/escape"}).status_code == 422
+
+
+def test_candidate_terminal_uses_visible_snapshot_and_stays_in_workspace(
+    monkeypatch, candidate_client, examiner_client, isolated_app,
+):
+    client = candidate_client["client"]
+    examiner = examiner_client["client"]
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/helpers/example.py", "content": "print('candidate file')\n",
+    })
+    assert created.status_code == 200
+
+    seen = {}
+
+    def fake_container(work, task, command, cwd):
+        seen["command"] = command
+        seen["cwd"] = cwd
+        seen["helper"] = (work / "app/helpers/example.py").read_text(encoding="utf-8")
+        seen["hidden"] = (work / "tests/test_hidden.py").exists()
+        return {"cwd": cwd, "exit_code": 0, "status": "finished", "output": "example.py\n"}
+
+    monkeypatch.setattr(isolated_app.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(isolated_app, "run_terminal_container", fake_container)
+
+    changed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd app"})
+    assert changed.status_code == 200 and changed.json()["cwd"] == "app"
+    listed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "app/helpers"})
+    assert listed.status_code == 200 and listed.json()["output"] == "example.py\n"
+    assert seen == {"command": "ls", "cwd": "app/helpers", "helper": "print('candidate file')\n", "hidden": False}
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd ../../", "cwd": "app"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "../"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "pwd\nls"}).status_code == 422
+    assert examiner.post(f"/api/sessions/{sid}/terminal", json={"command": "ls"}).status_code == 403
+    assert any(item["type"] == "terminal_command" for item in client.get(f"/api/sessions/{sid}").json()["events"])
+
+

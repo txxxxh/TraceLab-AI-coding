@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import uuid
 
 import httpx
 
@@ -141,13 +143,82 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch, candidate_client
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests(candidate_client):
     client = candidate_client["client"]
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) == 17
+    assert len(tasks) >= 19
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
         assert t.get("title")
         assert t.get("type") in ("bug-fix", "feature", "algorithm")
+
+
+def test_manual_grade_flow_and_integrity(candidate_client, examiner_client):
+    client = candidate_client["client"]
+    examiner = examiner_client["client"]
+    created = client.post("/api/sessions").json()
+    sid = created["id"]
+    client.post(f"/api/sessions/{sid}/submit")
+    before = examiner.get(f"/api/sessions/{sid}").json()
+    assert before["submission"]["score"]["quality"] is None
+    graded = examiner.post(f"/api/sessions/{sid}/grade", json={"quality": 12, "comment": "边界处理完整"})
+    assert graded.status_code == 200
+    score = graded.json()["submission"]["score"]
+    assert score["quality"] == 12
+    assert score["quality_comment"] == "边界处理完整"
+    assert score["total"] == round(score["auto_subtotal"] + 12, 1)
+    assert graded.json()["manual_grade_integrity"] is True
+    assert examiner.post(f"/api/sessions/{sid}/grade", json={"quality": 16, "comment": ""}).status_code == 422
+
+
+def test_examiner_can_version_and_archive_question_bank_tasks(candidate_client, examiner_client):
+    client = candidate_client["client"]
+    examiner = examiner_client["client"]
+    assert examiner.get("/question-bank").status_code == 200
+    assert client.get("/question-bank").status_code == 403
+    assert client.get("/api/admin/tasks").status_code == 403
+
+    source = next(
+        task for task in examiner.get("/api/admin/tasks").json()
+        if task["id"] == "backend-decimal-fix"
+    )
+    definition = {key: value for key, value in source.items() if key != "active"}
+    definition["id"] = f"test-versioned-task-{uuid.uuid4().hex[:8]}"
+    definition["title"] = "Version one"
+    created = examiner.post("/api/admin/tasks", json=definition)
+    assert created.status_code == 200
+    assert created.json()["version"] == 1
+
+    first_exam = examiner.post("/api/exams", json={
+        "task_id": definition["id"], "task_version": 1, "max_attempts": 2,
+    }).json()
+    updated = {**definition, "title": "Version two"}
+    updated["hidden_tests"] = definition["hidden_tests"] + "\n# version two"
+    saved = examiner.put(f"/api/admin/tasks/{definition['id']}", json=updated)
+    assert saved.status_code == 200
+    assert saved.json()["version"] == 2
+    assert examiner.put(f"/api/admin/tasks/{definition['id']}", json=updated).status_code == 409
+
+    old_exam = examiner.get(f"/api/sessions/{first_exam['id']}").json()
+    assert old_exam["task"]["title"] == "Version one"
+    assert old_exam["task_version"] == 1
+    joined = client.post("/api/exams/join", json={"exam_code": first_exam["exam_code"]})
+    assert joined.status_code == 200
+    assert joined.json()["task"]["title"] == "Version one"
+    assert joined.json()["task_version"] == 1
+
+    current = next(
+        task for task in client.get("/api/tasks").json()
+        if task["id"] == definition["id"]
+    )
+    assert current["title"] == "Version two"
+    assert current["version"] == 2
+    assert "hidden_tests" not in current
+
+    archived = examiner.post(f"/api/admin/tasks/{definition['id']}/archive")
+    assert archived.status_code == 200
+    assert definition["id"] not in {task["id"] for task in client.get("/api/tasks").json()}
+    assert client.get(f"/api/sessions/{joined.json()['id']}").json()["task"]["title"] == "Version one"
+    assert examiner.post("/api/exams", json={"task_id": definition["id"]}).status_code == 404
 
 
 def test_tasks_filter_by_role(candidate_client):
@@ -177,11 +248,23 @@ def test_frontend_tasks_declare_node_isolation_runtime(candidate_client, isolate
 
 
 def test_python_runner_preinstalls_numpy(isolated_app):
-    from pathlib import Path
     runner = Path(__file__).parents[2] / "runners" / "python"
     content = (runner / "Dockerfile").read_text(encoding="utf-8")
     dependencies = (runner / "requirements.txt").read_text(encoding="utf-8")
     assert isolated_app.PYTHON_RUNNER_IMAGE == "tracelab-python-runner:3.12-v1"
     assert "runner-requirements.txt" in content
     assert "numpy==" in dependencies
+
+
+def test_c_and_cpp_tasks_use_isolated_gcc_runner(candidate_client, isolated_app):
+    client = candidate_client["client"]
+    tasks = {task["id"]: task for task in client.get("/api/tasks").json()}
+    c_task = tasks["backend-c-sum"]
+    cpp_task = tasks["backend-cpp-unique"]
+    assert c_task["runtime"] == "c" and c_task["entry"]["file"].endswith(".c")
+    assert cpp_task["runtime"] == "cpp" and cpp_task["entry"]["file"].endswith(".cpp")
+    assert c_task["image"] == cpp_task["image"] == isolated_app.GCC_RUNNER_IMAGE
+    assert "hidden_tests" not in c_task and "hidden_tests" not in cpp_task
+    dockerfile = Path(__file__).parents[2] / "runners" / "gcc" / "Dockerfile"
+    assert "gcc:14" in dockerfile.read_text(encoding="utf-8")
 
