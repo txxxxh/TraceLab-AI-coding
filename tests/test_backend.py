@@ -404,3 +404,40 @@ def test_harness_runtime_config_defaults_and_node():
     img2, cmd2 = app_module._harness_runtime_config({"runtime": "node", "image": "node:22-slim", "test_command": ["node", "--test"]})
     assert img2 == "node:22-slim"
     assert cmd2 == ["node", "--test"]
+
+
+def test_qwen_controller_history_preserves_file_and_test_output():
+    import app as app_module
+    from harness import HarnessEvent
+
+    long_code = "def calculate_total(prices, discount_percent=0):\n" + ("    # line\n" * 60) + "    return '0.00'\n"
+    history = [
+        HarnessEvent(1, "run_started", {"task": "修复精度"}),
+        HarnessEvent(2, "model_request", {"step": 1}),
+        HarnessEvent(3, "model_action", {"step": 1, "action": "read_file", "arguments": {"path": "app/pricing.py"}}),
+        HarnessEvent(4, "tool_started", {"step": 1, "tool": "read_file"}),
+        HarnessEvent(5, "tool_finished", {"step": 1, "tool": "read_file", "result": {"path": "app/pricing.py", "content": long_code}}),
+        HarnessEvent(6, "model_error", {"step": 2, "error": "模型未返回 JSON 动作"}),
+        HarnessEvent(7, "tool_finished", {"step": 3, "tool": "run_tests", "result": {"exit_code": 1, "timed_out": False, "sandbox": True, "stdout": "", "stderr": "AssertionError: '0.04' != '0.05'"}}),
+    ]
+    rendered = app_module.QwenModelController._recent_history(history)
+    assert "return '0.00'" in rendered
+    assert "AssertionError: '0.04' != '0.05'" in rendered
+    assert "动作格式错误" in rendered
+
+
+def test_harness_live_mode_rejects_without_api_key_and_events_endpoint():
+    sid = client.post("/api/sessions").json()["id"]
+    resp = client.post("/api/harness/runs", json={"session_id": sid, "mode": "live"})
+    assert resp.status_code == 400
+    assert "LLM_API_KEY" in resp.json()["detail"]
+
+    run_resp = client.post(
+        "/api/harness/runs",
+        json={"session_id": sid, "actions": [{"action": "list_files"}, {"action": "finish_task", "arguments": {"summary": "ok"}}]},
+    )
+    assert run_resp.status_code == 200
+    run_id = run_resp.json()["run_id"]
+    events_resp = client.get(f"/api/harness/runs/{run_id}/events")
+    assert events_resp.status_code == 200
+    assert events_resp.json()["run_id"] == run_id

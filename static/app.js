@@ -16,10 +16,91 @@ let authUser = null;
 let serverSyncAt = 0;
 let deadlineRefreshBusy = false;
 let harnessRunId=null,harnessTimer=null;
-function renderHarness(run){$('harnessStatus').textContent=run.status;$('abortHarness').disabled=!['created','running','waiting_model','executing_tool'].includes(run.status);$('harnessEvents').textContent=(run.events||[]).map(e=>`${e.sequence}. ${e.type} ${JSON.stringify(e.detail||{})}`).join('\n');}
-async function pollHarness(){if(!harnessRunId)return;const run=await api(`/harness/runs/${harnessRunId}`);renderHarness(run);if(['completed','failed','aborted','timeout'].includes(run.status)){clearInterval(harnessTimer);harnessTimer=null;}}
-async function startHarness(){if(!session)return;const run=await api('/harness/runs',{method:'POST',body:JSON.stringify({session_id:session.id,task:session.task?.title||'',actions:[{action:'list_files'},{action:'run_tests',arguments:{timeout:20}},{action:'finish_task',arguments:{summary:'验证完成'}}]})});harnessRunId=run.run_id;renderHarness(run);harnessTimer=setInterval(pollHarness,400);}
-async function abortHarness(){if(harnessRunId)renderHarness(await api(`/harness/runs/${harnessRunId}/abort`,{method:'POST'}));}
+const HARNESS_ACTIVE_STATES=['created','running','waiting_model','executing_tool'];
+const HARNESS_STATUS_LABELS={created:'已创建',running:'运行中',waiting_model:'等待模型',executing_tool:'执行工具',completed:'已完成',failed:'执行失败',aborted:'已中止',timeout:'已超时'};
+function formatHarnessEvent(e){
+  const d=e.detail||{};
+  if(e.type==='run_started') return `${e.sequence}. [开始] mode=${d.mode||'scripted'} task=${d.task||''}`;
+  if(e.type==='model_action') return `${e.sequence}. [步骤${d.step||'?'} 动作] ${d.action} ${d.action==='write_file'?`(path=${d.arguments?.path||''})`:JSON.stringify(d.arguments||{})}`;
+  if(e.type==='tool_finished'){
+    const r=d.result||{};
+    if(d.tool==='list_files') return `${e.sequence}. [工具完成] list_files -> ${(r.files||[]).length} 个文件`;
+    if(d.tool==='read_file') return `${e.sequence}. [工具完成] read_file -> ${r.path||''} (${(r.content||'').length} chars)`;
+    if(d.tool==='write_file') return `${e.sequence}. [工具完成] write_file -> ${r.path||''} (${r.changed?'已修改':'无变化'})`;
+    if(d.tool==='run_tests'||d.tool==='run_command') return `${e.sequence}. [工具完成] ${d.tool} -> exit=${r.exit_code} sandbox=${r.sandbox}${r.timed_out?' (超时)':''}`;
+    return `${e.sequence}. [工具完成] ${d.tool}`;
+  }
+  if(e.type==='tool_error') return `${e.sequence}. [工具错误] ${d.tool}: ${d.error||''}`;
+  if(e.type==='model_error') return `${e.sequence}. [模型格式错误] ${d.error||''}`;
+  if(e.type==='abort_requested') return `${e.sequence}. [收到中止请求]`;
+  if(e.type==='run_completed') return `${e.sequence}. [完成] ${d.summary||''}`;
+  if(e.type==='run_aborted'||e.type==='run_failed'||e.type==='run_timeout') return `${e.sequence}. [${e.type}] ${d.error||''}`;
+  return null;
+}
+function renderHarness(run){
+  const active=HARNESS_ACTIVE_STATES.includes(run.status);
+  const label=HARNESS_STATUS_LABELS[run.status]||run.status;
+  const stepText=run.step?` · 步骤 ${run.step}/${run.max_steps||20}`:'';
+  const st=$('harnessStatus');
+  st.textContent=label+stepText;
+  st.dataset.state=run.status;
+  $('startHarness').disabled=active;
+  $('abortHarness').disabled=!active;
+  const summaryParts=[];
+  if(run.score?.summary) summaryParts.push(`评测：${run.score.summary}`);
+  else if(run.result?.summary) summaryParts.push(`总结：${run.result.summary}`);
+  if(run.error) summaryParts.push(`错误：${run.error}`);
+  if(run.changed_files?.length) summaryParts.push(`修改文件：${run.changed_files.join(', ')}`);
+  if(run.token_usage?.total_tokens) summaryParts.push(`Token：${run.token_usage.total_tokens}`);
+  $('harnessSummary').textContent=summaryParts.join(' | ')||(active?'Harness 正在沙箱中执行…':'等待执行');
+  const lines=(run.events||[]).map(formatHarnessEvent).filter(Boolean);
+  const pre=$('harnessEvents');
+  pre.textContent=lines.join('\n')||'等待事件...';
+  pre.scrollTop=pre.scrollHeight;
+}
+function stopHarnessPolling(){if(harnessTimer){clearInterval(harnessTimer);harnessTimer=null;}}
+async function pollHarness(){
+  if(!harnessRunId)return;
+  try{
+    const run=await api(`/harness/runs/${harnessRunId}`);
+    renderHarness(run);
+    if(!HARNESS_ACTIVE_STATES.includes(run.status)&&run.finished_at) stopHarnessPolling();
+  }catch(e){
+    stopHarnessPolling();
+    notify('获取 Harness 状态失败：'+e.message);
+  }
+}
+async function startHarness(){
+  if(!session)return;
+  stopHarnessPolling();
+  const mode=$('harnessMode')?.value||'scripted';
+  const payload={session_id:session.id,mode,task:session.task?.title||'',max_steps:mode==='live'?12:10};
+  if(mode==='scripted'){
+    const entry=session.task?.editable?.[0]||'README.md';
+    payload.actions=[
+      {action:'list_files'},
+      {action:'read_file',arguments:{path:entry}},
+      {action:'run_tests',arguments:{timeout:20}},
+      {action:'finish_task',arguments:{summary:'脚本模式多步工具链验证完成'}}
+    ];
+  }
+  try{
+    const run=await api('/harness/runs',{method:'POST',body:JSON.stringify(payload)});
+    harnessRunId=run.run_id;
+    renderHarness(run);
+    harnessTimer=setInterval(pollHarness,500);
+  }catch(e){
+    notify('启动 Harness 失败：'+e.message);
+  }
+}
+async function abortHarness(){
+  if(!harnessRunId)return;
+  try{
+    renderHarness(await api(`/harness/runs/${harnessRunId}/abort`,{method:'POST'}));
+  }catch(e){
+    notify('中止 Harness 失败：'+e.message);
+  }
+}
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}

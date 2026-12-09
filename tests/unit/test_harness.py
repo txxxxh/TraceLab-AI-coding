@@ -1,35 +1,188 @@
 import shutil
 import subprocess
-import threading,time
+import threading
+import time
 from pathlib import Path
+
 import pytest
-from harness import Action,HarnessRunner,RunStatus,ScriptedModelController,WorkspaceTools
+
+from harness import Action, HarnessRunner, RunStatus, ScriptedModelController, WorkspaceTools
+from tasks import get_task
+
 
 def _docker_ready():
-    if not shutil.which('docker'):
+    if not shutil.which("docker"):
         return False
     try:
-        return subprocess.run(['docker','info'],capture_output=True,timeout=5).returncode==0
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=5).returncode == 0
     except Exception:
         return False
 
-def test_action_and_path_validation():
-    assert Action.from_value('{"action":"list_files"}').name=="list_files"
-    with pytest.raises(ValueError): Action.from_value({"action":"bad"})
-    with pytest.raises(ValueError): WorkspaceTools(Path('.')).read_file('../x')
 
-def test_runner_edit_and_finish(tmp_path):
-    r=HarnessRunner(tmp_path,ScriptedModelController([{"action":"write_file","arguments":{"path":"x.txt","content":"ok"}},{"action":"finish_task","arguments":{"summary":"done"}}])); result=r.run(); assert r.status is RunStatus.COMPLETED and result['summary']=='done'
+def test_action_and_path_validation(tmp_path):
+    assert Action.from_value('{"action":"list_files"}').name == "list_files"
+    assert Action.from_value('```json\n{"action":"list_files","arguments":{}}\n```').name == "list_files"
+    with pytest.raises(ValueError):
+        Action.from_value({"action": "bad"})
+    with pytest.raises(ValueError):
+        Action.from_value({"action": "list_files", "arguments": "not-an-object"})
 
-def test_run_command_refuses_without_docker(monkeypatch,tmp_path):
+    tools = WorkspaceTools(tmp_path)
+    with pytest.raises(ValueError):
+        tools.read_file("../x")
+    with pytest.raises(ValueError):
+        tools.read_file(".git/config")
+    with pytest.raises(ValueError):
+        tools.write_file(".git/hooks/pre-commit", "evil")
+
+
+def test_list_files_excludes_git_and_caches(tmp_path):
+    (tmp_path / ".git" / "objects").mkdir(parents=True)
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "a.pyc").write_bytes(b"123")
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "pricing.py").write_text("x = 1\n", encoding="utf-8")
+
+    files = WorkspaceTools(tmp_path).list_files()["files"]
+    assert files == ["app/pricing.py"]
+
+
+def test_runner_real_task_multistep_fix_and_diff(tmp_path):
+    """端到端模拟真实考题 backend-decimal-fix 的多步修复流程：列文件 -> 读代码 -> 写修复 -> 完成。"""
+    task = get_task("backend-decimal-fix")
+    for rel, content in task["starter"].items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    fixed_code = (
+        "from decimal import Decimal, ROUND_HALF_UP\n\n"
+        "def calculate_total(prices, discount_percent=0):\n"
+        "    if not isinstance(discount_percent, int) or isinstance(discount_percent, bool) or not (0 <= discount_percent <= 100):\n"
+        "        raise ValueError('invalid discount')\n"
+        "    subtotal = Decimal('0')\n"
+        "    for p in prices:\n"
+        "        val = Decimal(str(p))\n"
+        "        if val < 0:\n"
+        "            raise ValueError('negative price')\n"
+        "        subtotal += val\n"
+        "    total = subtotal * (Decimal(100 - discount_percent) / Decimal(100))\n"
+        "    return str(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))\n"
+    )
+    controller = ScriptedModelController([
+        {"action": "list_files", "arguments": {}},
+        {"action": "read_file", "arguments": {"path": "app/pricing.py"}},
+        {"action": "write_file", "arguments": {"path": "app/pricing.py", "content": fixed_code}},
+        {"action": "finish_task", "arguments": {"summary": "使用 Decimal 与 ROUND_HALF_UP 修复精度与校验"}},
+    ])
+    runner = HarnessRunner(tmp_path, controller, task=task["title"], mode="scripted")
+    result = runner.run()
+    snap = runner.snapshot()
+
+    assert runner.status is RunStatus.COMPLETED
+    assert result["steps"] == 4
+    assert snap["changed_files"] == ["app/pricing.py"]
+    write_events = [e for e in snap["events"] if e["type"] == "tool_finished" and e["detail"]["tool"] == "write_file"]
+    assert write_events and write_events[0]["detail"]["result"]["changed"] is True
+    assert "ROUND_HALF_UP" in write_events[0]["detail"]["result"]["diff"]
+
+    # 直接在本地校验修复后的函数行为
+    ns = {}
+    exec((tmp_path / "app/pricing.py").read_text(encoding="utf-8"), ns)
+    assert ns["calculate_total"](["0.05"], 10) == "0.05"
+    assert ns["calculate_total"](["0.15"], 10) == "0.14"
+    assert ns["calculate_total"]([], 0) == "0.00"
+    with pytest.raises(ValueError):
+        ns["calculate_total"](["-0.01"], 0)
+
+
+def test_runner_recovers_from_tool_and_model_errors(tmp_path):
+    """连续错误未达上限时可恢复，工具成功后重置错误计数。"""
+    controller = ScriptedModelController([
+        {"action": "invalid_action"},  # model_error #1
+        {"action": "read_file", "arguments": {"path": "missing.py"}},  # tool_error #2
+        {"action": "write_file", "arguments": {"path": "ok.txt", "content": "recovered"}},  # resets errors
+        {"action": "read_file", "arguments": {"path": "ok.txt"}},
+        {"action": "finish_task", "arguments": {"summary": "recovered"}},
+    ])
+    runner = HarnessRunner(tmp_path, controller, max_errors=3)
+    runner.run()
+    snap = runner.snapshot()
+
+    assert runner.status is RunStatus.COMPLETED
+    assert any(e["type"] == "model_error" for e in snap["events"])
+    assert any(e["type"] == "tool_error" for e in snap["events"])
+    assert (tmp_path / "ok.txt").read_text(encoding="utf-8") == "recovered"
+
+
+def test_runner_fails_when_error_limit_reached(tmp_path):
+    controller = ScriptedModelController([
+        {"action": "read_file", "arguments": {"path": "a.py"}},
+        {"action": "read_file", "arguments": {"path": "b.py"}},
+    ])
+    runner = HarnessRunner(tmp_path, controller, max_errors=2)
+    runner.run()
+    assert runner.status is RunStatus.FAILED
+    assert "tool error limit reached" in (runner.error or "")
+
+
+def test_runner_timeout_when_max_steps_exceeded(tmp_path):
+    controller = ScriptedModelController([
+        {"action": "list_files"},
+        {"action": "list_files"},
+        {"action": "list_files"},
+    ])
+    runner = HarnessRunner(tmp_path, controller, max_steps=2)
+    runner.run()
+    assert runner.status is RunStatus.TIMEOUT
+    assert "maximum steps exceeded" in (runner.error or "")
+
+
+def test_runner_abort_while_waiting_for_model(tmp_path):
+    """不依赖 Docker：在等待模型响应期间触发中止，应在模型返回后立刻中止且不执行后续工具。"""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingController:
+        def next_action(self, context, history):
+            entered.set()
+            release.wait(timeout=2)
+            return {"action": "write_file", "arguments": {"path": "should_not_exist.txt", "content": "no"}}
+
+    runner = HarnessRunner(tmp_path, BlockingController())
+    t = threading.Thread(target=runner.run)
+    t.start()
+    assert entered.wait(timeout=2)
+    assert runner.abort() is True
+    release.set()
+    t.join(timeout=3)
+
+    assert runner.status is RunStatus.ABORTED
+    assert not (tmp_path / "should_not_exist.txt").exists()
+    assert runner.abort() is False  # 终态后再次中止返回 False
+
+
+def test_run_command_refuses_without_docker(monkeypatch, tmp_path):
     # 安全回归：没有 Docker 时，绝不能回退到宿主机执行命令。
-    marker=tmp_path/"pwned.txt"
-    monkeypatch.setattr(shutil,'which',lambda _:None)
-    res=WorkspaceTools(tmp_path).run_command(["python","-c",f"open({str(marker)!r},'w').write('x')"])
-    assert res['sandbox'] is False and res['exit_code'] is None and not marker.exists()
+    marker = tmp_path / "pwned.txt"
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    res = WorkspaceTools(tmp_path).run_command(["python", "-c", f"open({str(marker)!r},'w').write('x')"])
+    assert res["sandbox"] is False and res["exit_code"] is None and not marker.exists()
 
-@pytest.mark.skipif(not _docker_ready(), reason='需要可用的 Docker 守护进程')
-def test_runner_abort(tmp_path):
-    r=HarnessRunner(tmp_path,ScriptedModelController([{"action":"run_command","arguments":{"command":["python","-c","import time;time.sleep(5)"]}}]),command_timeout=10); t=threading.Thread(target=r.run); t.start(); deadline=time.time()+2
-    while r.status is not RunStatus.EXECUTING_TOOL and time.time()<deadline: time.sleep(.01)
-    r.abort(); t.join(3); assert r.status is RunStatus.ABORTED
+
+@pytest.mark.skipif(not _docker_ready(), reason="需要可用的 Docker 守护进程")
+def test_runner_abort_in_docker(tmp_path):
+    r = HarnessRunner(
+        tmp_path,
+        ScriptedModelController([{"action": "run_command", "arguments": {"command": ["python", "-c", "import time;time.sleep(5)"]}}]),
+        command_timeout=10,
+    )
+    t = threading.Thread(target=r.run)
+    t.start()
+    deadline = time.time() + 2
+    while r.status is not RunStatus.EXECUTING_TOOL and time.time() < deadline:
+        time.sleep(0.01)
+    r.abort()
+    t.join(3)
+    assert r.status is RunStatus.ABORTED

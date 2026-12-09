@@ -62,7 +62,20 @@
         <div class="prompt-suggestions"><button data-prompt="帮我分析当前代码可能存在的问题，但先不要直接给出完整答案。">分析代码</button><button data-prompt="我应该如何设计边界测试？">测试建议</button></div>
         <div class="agent-input"><textarea id="agentPrompt" rows="2" placeholder="输入问题，Enter 发送"></textarea><button id="sendPrompt" aria-label="发送">发送</button></div>
         <div class="agent-connection"><span id="llmCheckResult">尚未检测连接</span></div>
-<div class="harness-panel"><strong>Coding Harness</strong><span id="harnessStatus">未运行</span><div><button id="startHarness">运行 Harness</button><button id="abortHarness" disabled>中止</button></div><pre id="harnessEvents">模型执行和工具结果会显示在这里。</pre></div>      </aside>
+        <div class="harness-panel">
+          <div class="harness-head"><strong>Coding Harness</strong><span id="harnessStatus" class="harness-status">未运行</span></div>
+          <div class="harness-controls">
+            <select id="harnessMode" aria-label="Harness 模式">
+              <option value="live">真实模型 (Qwen)</option>
+              <option value="scripted">演示脚本 (Scripted)</option>
+            </select>
+            <button id="startHarness">运行</button>
+            <button id="abortHarness" disabled>中止</button>
+          </div>
+          <div id="harnessSummary" class="harness-summary">选择模式后点击运行，可观察多步工具调用、测试判分与中止控制。</div>
+          <pre id="harnessEvents">模型执行和工具结果会显示在这里。</pre>
+        </div>
+      </aside>
     </div>
   </div>
 
