@@ -1,0 +1,52 @@
+name: Windows Startup Scripts
+
+on:
+  push:
+    paths:
+      - "start.ps1"
+      - "start.bat"
+      - "tests/test_windows_startup.py"
+      - ".github/workflows/windows-startup.yml"
+  pull_request:
+    paths:
+      - "start.ps1"
+      - "start.bat"
+      - "tests/test_windows_startup.py"
+      - ".github/workflows/windows-startup.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows-scripts:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install pytest
+
+      - name: Validate start.ps1 PowerShell AST syntax
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "start.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
+      - name: Run Windows startup script static tests
+        run: python -m pytest tests/test_windows_startup.py -v

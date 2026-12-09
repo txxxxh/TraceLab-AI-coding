@@ -1,4 +1,4 @@
-# TraceLab 一键启动（Windows PowerShell）
+﻿# TraceLab 一键启动（Windows PowerShell）
 # 用法：在项目根目录执行  powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 $ErrorActionPreference = "Stop"
@@ -28,22 +28,65 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Python 评测容器在考试时禁用网络，先构建包含题目依赖的本地镜像
+# 评测容器在考试时禁用网络，先构建包含题目依赖与编译工具链的本地镜像
 if (-not $env:PYTHON_RUNNER_IMAGE) { $env:PYTHON_RUNNER_IMAGE = "tracelab-python-runner:3.12-v1" }
+if (-not $env:GCC_RUNNER_IMAGE) { $env:GCC_RUNNER_IMAGE = "tracelab-gcc-runner:14-v1" }
+
+function Build-RunnerImage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$ImageTag,
+        [Parameter(Mandatory = $true)][string]$DockerfilePath,
+        [Parameter(Mandatory = $true)][string]$ImpactHint
+    )
+
+    Write-Host "正在检查 $Label 评测镜像（依赖未变化时使用 Docker 缓存）..."
+    if (-not (Test-Path -LiteralPath $DockerfilePath)) {
+        Write-Host "[警告] $Label 评测镜像 ($ImageTag) 构建跳过：未找到 $DockerfilePath。$ImpactHint，不影响服务启动。" -ForegroundColor Yellow
+        return
+    }
+
+    $prevPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        docker build -t $ImageTag -f $DockerfilePath .
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPreference
+    }
+
+    if ($buildExitCode -ne 0) {
+        Write-Host "[警告] $Label 评测镜像 ($ImageTag) 构建失败（退出码 $buildExitCode），请检查 Docker 网络、基础镜像拉取或 $DockerfilePath。$ImpactHint，不影响服务启动。" -ForegroundColor Yellow
+    }
+}
 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
-    docker info *> $null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "正在检查 Python 评测镜像（依赖未变化时使用 Docker 缓存）..."
-        docker build -t $env:PYTHON_RUNNER_IMAGE -f "runners\python\Dockerfile" .
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[警告] 评测镜像构建失败，考试将降级为仅做语法检查，不影响服务启动。" -ForegroundColor Yellow
-        }
+    $prevPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        docker info *> $null
+        $dockerReady = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevPreference
+    }
+
+    if ($dockerReady) {
+        Build-RunnerImage `
+            -Label "Python" `
+            -ImageTag $env:PYTHON_RUNNER_IMAGE `
+            -DockerfilePath "runners\python\Dockerfile" `
+            -ImpactHint "Python 题目将无法运行隐藏测试，可能降级或返回 runner error"
+
+        Build-RunnerImage `
+            -Label "GCC (C/C++)" `
+            -ImageTag $env:GCC_RUNNER_IMAGE `
+            -DockerfilePath "runners\gcc\Dockerfile" `
+            -ImpactHint "C/C++ 题目将无法编译和运行隐藏测试，可能降级或返回 runner error"
     } else {
-        Write-Host "提示：Docker 尚未启动，暂时跳过评测镜像构建。"
+        Write-Host "提示：Docker 尚未启动，暂时跳过 Python 与 GCC (C/C++) 评测镜像构建。Docker 不可用时，Python、C、C++ 均只做结构检查，无法运行隐藏测试。" -ForegroundColor Yellow
     }
 } else {
-    Write-Host "提示：未安装 Docker，暂时跳过评测镜像构建。"
+    Write-Host "提示：未安装 Docker，暂时跳过 Python 与 GCC (C/C++) 评测镜像构建。Docker 不可用时，Python、C、C++ 均只做结构检查，无法运行隐藏测试。" -ForegroundColor Yellow
 }
 
 Write-Host ""
