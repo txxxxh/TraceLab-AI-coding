@@ -15,6 +15,11 @@ let testQueueMonitorToken = 0;
 let authUser = null;
 let serverSyncAt = 0;
 let deadlineRefreshBusy = false;
+let harnessRunId=null,harnessTimer=null;
+function renderHarness(run){$('harnessStatus').textContent=run.status;$('abortHarness').disabled=!['created','running','waiting_model','executing_tool'].includes(run.status);$('harnessEvents').textContent=(run.events||[]).map(e=>`${e.sequence}. ${e.type} ${JSON.stringify(e.detail||{})}`).join('\n');}
+async function pollHarness(){if(!harnessRunId)return;const run=await api(`/harness/runs/${harnessRunId}`);renderHarness(run);if(['completed','failed','aborted','timeout'].includes(run.status)){clearInterval(harnessTimer);harnessTimer=null;}}
+async function startHarness(){if(!session)return;const run=await api('/harness/runs',{method:'POST',body:JSON.stringify({session_id:session.id,task:session.task?.title||'',actions:[{action:'list_files'},{action:'run_tests',arguments:{timeout:20}},{action:'finish_task',arguments:{summary:'验证完成'}}]})});harnessRunId=run.run_id;renderHarness(run);harnessTimer=setInterval(pollHarness,400);}
+async function abortHarness(){if(harnessRunId)renderHarness(await api(`/harness/runs/${harnessRunId}/abort`,{method:'POST'}));}
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -245,6 +250,7 @@ async function submit(){
   catch(e){notify('提交失败：'+e.message);updateHeader();}
 }
 function setup(){
+  $('startHarness').addEventListener('click',startHarness);$('abortHarness').addEventListener('click',abortHarness);
   document.querySelectorAll('.file-entry').forEach(x=>x.addEventListener('click',()=>changeFile(x.dataset.file)));
   $('codeEditor').addEventListener('input',()=>{countLines();scheduleCodeSave();});
   $('codeEditor').addEventListener('scroll',()=>{$('lineGutter').scrollTop=$('codeEditor').scrollTop;});

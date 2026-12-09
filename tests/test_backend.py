@@ -61,6 +61,16 @@ def test_lifecycle_and_events():
     assert len(submitted["events"]) >= 6
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "x"}).status_code == 409
 
+def test_harness_api_runs_and_exposes_events():
+    sid=client.post('/api/sessions').json()['id']
+    response=client.post('/api/harness/runs',json={'session_id':sid,'actions':[{'action':'list_files'},{'action':'finish_task','arguments':{'summary':'verified'}}]})
+    assert response.status_code==200; run_id=response.json()['run_id']; deadline=time.time()+3
+    while time.time()<deadline:
+        state=client.get(f'/api/harness/runs/{run_id}').json()
+        if state['status'] in {'completed','failed','aborted','timeout'}: break
+        time.sleep(.02)
+    assert state['status']=='completed'; assert any(e['type']=='tool_finished' for e in state['events'])
+
 
 def test_examiner_lists_named_sessions_and_reads_live_state():
     created = client.post("/api/sessions", json={"candidate_name": "张同学"})

@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from tasks import TASKS, get_task, public_task, recommend_tasks
+from harness import HarnessEvent, HarnessRunner, RunStatus, ScriptedModelController, TERMINAL_STATES
 
 ROOT = Path(__file__).resolve().parent
 # Read secrets from .env in the project root. Host environment wins if already set.
@@ -371,6 +372,7 @@ LOGIN_MAX_FAILURES = 5
 LOGIN_FAILURES = {}
 LOGIN_FAILURES_LOCK = threading.Lock()
 GIT_LOCK = threading.Lock()
+HARNESS_RUNS = {}
 
 
 def public_user(row):
@@ -1435,3 +1437,44 @@ def start_deadline_sweeper():
         if not DEADLINE_SWEEPER_STARTED:
             threading.Thread(target=deadline_sweeper, name="deadline-sweeper", daemon=True).start()
             DEADLINE_SWEEPER_STARTED = True
+
+class HarnessStart(BaseModel):
+    session_id: str = Field(min_length=36, max_length=36)
+    task: str = Field(default="", max_length=4000)
+    actions: list[dict] = Field(default_factory=list, max_length=50)
+    max_steps: int = Field(default=20, ge=1, le=100)
+
+def _harness_view(r):
+    return {"run_id":r.run_id,"status":r.status.value,"error":r.error,"result":r.result,"events":[{"sequence":e.sequence,"type":e.type,"detail":e.detail,"at":e.at} for e in r.events]}
+
+def _harness_get(run_id, request):
+    r=HARNESS_RUNS.get(run_id)
+    if not r: raise HTTPException(404,"coding harness 运行不存在")
+    authorize_session(request,r.session_id,examiner_read=True)
+    return r
+
+@app.post("/api/harness/runs")
+def start_harness(data: HarnessStart, request: Request):
+    row,_=authorize_session(request,data.session_id); require_active(row)
+    source=repo_path(data.session_id)
+    if not source.exists(): raise HTTPException(404,"会话工作区不存在")
+    run_root=REPO_ROOT/"harness_runs"/str(uuid.uuid4()); run_root.parent.mkdir(parents=True,exist_ok=True); shutil.copytree(source,run_root)
+    actions=data.actions or [{"action":"list_files"},{"action":"finish_task","arguments":{"summary":"demo completed"}}]
+    runner=HarnessRunner(run_root,ScriptedModelController(actions),task=data.task,max_steps=data.max_steps); runner.session_id=data.session_id; HARNESS_RUNS[runner.run_id]=runner
+    def execute():
+        runner.run()
+        with db() as conn: event(conn,data.session_id,"harness_completed",{"run_id":runner.run_id,"status":runner.status.value,"error":runner.error,"steps":len(runner.events)})
+    threading.Thread(target=execute,daemon=True).start()
+    return _harness_view(runner)
+
+@app.get("/api/harness/runs/{run_id}")
+def read_harness(run_id: str, request: Request): return _harness_view(_harness_get(run_id,request))
+
+@app.get("/api/harness/runs/{run_id}/events")
+def read_harness_events(run_id: str, request: Request): return {"run_id":run_id,"events":_harness_view(_harness_get(run_id,request))["events"]}
+
+@app.post("/api/harness/runs/{run_id}/abort")
+def abort_harness(run_id: str, request: Request):
+    runner=_harness_get(run_id,request)
+    if not runner.abort(): raise HTTPException(409,"coding harness 已经结束")
+    return _harness_view(runner)
