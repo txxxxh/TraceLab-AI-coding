@@ -1,5 +1,6 @@
 """TraceLab AI Coding exam platform with SQLite/PostgreSQL and Redis fallback."""
 import ast
+import asyncio
 import hashlib
 import hmac
 import difflib
@@ -373,6 +374,7 @@ LOGIN_FAILURES = {}
 LOGIN_FAILURES_LOCK = threading.Lock()
 GIT_LOCK = threading.Lock()
 HARNESS_RUNS = {}
+HARNESS_RUNS_LOCK = threading.Lock()
 
 
 def public_user(row):
@@ -1438,14 +1440,91 @@ def start_deadline_sweeper():
             threading.Thread(target=deadline_sweeper, name="deadline-sweeper", daemon=True).start()
             DEADLINE_SWEEPER_STARTED = True
 
+class QwenModelController:
+    """用真实模型（百炼 Qwen）驱动 harness：每步根据题目、工作区与历史返回一个结构化动作。"""
+    ACTION_SCHEMA = (
+        "可用动作（每步只输出一个 JSON 对象，不要输出 JSON 以外的文字）：\n"
+        '{"action":"list_files","arguments":{}}\n'
+        '{"action":"read_file","arguments":{"path":"相对路径"}}\n'
+        '{"action":"write_file","arguments":{"path":"相对路径","content":"文件内容"}}\n'
+        '{"action":"run_command","arguments":{"command":["命令","参数",...]}}\n'
+        '{"action":"run_tests","arguments":{}}\n'
+        '{"action":"finish_task","arguments":{"summary":"完成说明"}}\n'
+    )
+
+    def __init__(self, readme=""):
+        self.readme = readme or ""
+
+    def next_action(self, context, history):
+        if agent_mode() != "live":
+            raise RuntimeError("未配置 LLM_API_KEY，无法用真实模型驱动 harness")
+        system = (
+            "你是 AI Coding 平台里的自主编程 Agent，要独立完成一道编程题。"
+            "通过调用工具观察和修改工作区、运行测试，最终在认为完成时调用 finish_task。"
+            "先读题、读代码，再动手改；每次改动后运行测试验证。"
+            "\n\n" + self.ACTION_SCHEMA
+        )
+        files = context.get("files") or []
+        user = (
+            f"题目：{context.get('task', '')}\n"
+            f"题目说明(README)：\n{self.readme[:2000]}\n"
+            "当前工作区文件：\n" + ("\n".join(str(f) for f in files[:200]) or "(空)") + "\n"
+            f"最近步骤：\n{self._recent_history(history)}\n"
+            "请输出下一步要执行的一个动作（只输出 JSON 对象）。"
+        )
+        answer, _ = asyncio.run(call_qwen(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=1800,
+        ))
+        return self._parse_action(answer)
+
+    @staticmethod
+    def _summarize(value, limit=400):
+        if isinstance(value, str):
+            return value[:limit]
+        try:
+            return json.dumps(value, ensure_ascii=False)[:limit]
+        except (TypeError, ValueError):
+            return str(value)[:limit]
+
+    @staticmethod
+    def _recent_history(history, limit=8):
+        lines = []
+        for e in history[-limit:]:
+            d = e.detail or {}
+            if e.type == "tool_finished":
+                lines.append(f"{e.sequence}. {d.get('tool', '?')} -> {QwenModelController._summarize(d.get('result'))}")
+            elif e.type == "tool_error":
+                lines.append(f"{e.sequence}. 错误 {d.get('tool', '?')}: {QwenModelController._summarize(d.get('error'))}")
+            elif e.type == "model_action":
+                lines.append(f"{e.sequence}. 动作 {d.get('action', '?')} {QwenModelController._summarize(d.get('arguments'))}")
+            else:
+                lines.append(f"{e.sequence}. {e.type}")
+        return "\n".join(lines) or "(无)"
+
+    @staticmethod
+    def _parse_action(text):
+        text = (text or "").strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(f"模型未返回 JSON 动作：{text[:500]}")
+        raw = text[start:end + 1]
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"模型动作 JSON 解析失败：{raw[:500]}") from exc
+
+
 class HarnessStart(BaseModel):
     session_id: str = Field(min_length=36, max_length=36)
     task: str = Field(default="", max_length=4000)
     actions: list[dict] = Field(default_factory=list, max_length=50)
     max_steps: int = Field(default=20, ge=1, le=100)
+    mode: str = Field(default="scripted", pattern="^(scripted|live)$")
 
 def _harness_view(r):
-    return {"run_id":r.run_id,"status":r.status.value,"error":r.error,"result":r.result,"events":[{"sequence":e.sequence,"type":e.type,"detail":e.detail,"at":e.at} for e in r.events]}
+    return r.snapshot()
 
 def _harness_get(run_id, request):
     r=HARNESS_RUNS.get(run_id)
@@ -1453,17 +1532,51 @@ def _harness_get(run_id, request):
     authorize_session(request,r.session_id,examiner_read=True)
     return r
 
+def _harness_runtime_config(task):
+    runtime = task.get("runtime", "python")
+    image = task.get("image", PYTHON_RUNNER_IMAGE if runtime == "python" else "node:22-slim")
+    test_command = task.get("test_command", ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"])
+    return image, test_command
+
+
+def _cleanup_harness_runs(grace_seconds=300):
+    now_ = time.time()
+    with HARNESS_RUNS_LOCK:
+        stale = [rid for rid, r in HARNESS_RUNS.items()
+                 if getattr(r, "finished_at", None) and now_ - r.finished_at > grace_seconds]
+        for rid in stale:
+            HARNESS_RUNS.pop(rid, None)
+
+
 @app.post("/api/harness/runs")
 def start_harness(data: HarnessStart, request: Request):
     row,_=authorize_session(request,data.session_id); require_active(row)
     source=repo_path(data.session_id)
     if not source.exists(): raise HTTPException(404,"会话工作区不存在")
+    task_obj = get_task(row["task_id"])
+    image, test_command = _harness_runtime_config(task_obj)
+    _cleanup_harness_runs()
     run_root=REPO_ROOT/"harness_runs"/str(uuid.uuid4()); run_root.parent.mkdir(parents=True,exist_ok=True); shutil.copytree(source,run_root)
-    actions=data.actions or [{"action":"list_files"},{"action":"finish_task","arguments":{"summary":"demo completed"}}]
-    runner=HarnessRunner(run_root,ScriptedModelController(actions),task=data.task,max_steps=data.max_steps); runner.session_id=data.session_id; HARNESS_RUNS[runner.run_id]=runner
+    if data.mode == "live":
+        if agent_mode() != "live":
+            raise HTTPException(400, "未配置 LLM_API_KEY，无法用真实模型驱动 harness")
+        controller = QwenModelController(readme=task_obj["starter"].get("README.md", ""))
+    else:
+        actions = data.actions or [{"action":"list_files"},{"action":"finish_task","arguments":{"summary":"demo completed"}}]
+        controller = ScriptedModelController(actions)
+    runner=HarnessRunner(run_root,controller,task=data.task,max_steps=data.max_steps,test_command=test_command,image=image); runner.session_id=data.session_id; runner.run_root=run_root
+    with HARNESS_RUNS_LOCK: HARNESS_RUNS[runner.run_id]=runner
     def execute():
         runner.run()
-        with db() as conn: event(conn,data.session_id,"harness_completed",{"run_id":runner.run_id,"status":runner.status.value,"error":runner.error,"steps":len(runner.events)})
+        try:
+            files={p: (run_root/p).read_text(encoding="utf-8",errors="replace")
+                   for p in task_obj["editable"] if (run_root/p).exists()}
+            runner.score=isolated_tests(task_obj,files)
+        except Exception as exc:
+            runner.score={"status":"score_error","summary":f"判分失败：{type(exc).__name__}","passed":None,"total":None}
+        runner.finished_at=time.time()
+        shutil.rmtree(run_root,ignore_errors=True)
+        with db() as conn: event(conn,data.session_id,"harness_completed",{"run_id":runner.run_id,"status":runner.status.value,"error":runner.error,"steps":len(runner.events),"score":runner.score})
     threading.Thread(target=execute,daemon=True).start()
     return _harness_view(runner)
 
