@@ -84,13 +84,14 @@ function renderTask(){
   $('taskDialogTitle').textContent=session.task.title;
   $('taskRole').textContent=`${session.task.role} · ${session.task.level}`;
 }
+function fileMeta(path){return path.endsWith('.md')?['markdown','M']:path.endsWith('.js')||path.endsWith('.json')?['javascript','JS']:path.endsWith('.cpp')||path.endsWith('.cc')||path.endsWith('.hpp')?['cpp','C++']:path.endsWith('.c')||path.endsWith('.h')?['c','C']:['python','Py'];}
 function renderFileTree(){
   if(!session)return;
   const files=session.files||{};
   const keys=Object.keys(files);
   const tree=$('fileTree');
   tree.innerHTML='<div class="tree-title">EXPLORER <span>⌄</span></div>';
-  const fileEntry=(path,label)=>{const md=path.endsWith('.md');const js=path.endsWith('.js')||path.endsWith('.json');const cls=md?'markdown':js?'javascript':'python';const icon=md?'M':js?'JS':'Py';const active=path===currentFile?' active':'';return `<button class="file-entry${active}" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(label)}</button>`;};
+  const fileEntry=(path,label)=>{const [cls,icon]=fileMeta(path);const active=path===currentFile?' active':'';return `<button class="file-entry${active}" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(label)}</button>`;};
   const top=keys.filter(k=>!k.includes('/'));
   const dirs={};
   keys.filter(k=>k.includes('/')).forEach(k=>{const d=k.split('/')[0];(dirs[d]=dirs[d]||[]).push(k);});
@@ -104,9 +105,9 @@ function renderFile() {
   $('codeEditor').value=session.files[currentFile] || '';
   $('codeEditor').readOnly=!editable;
   $('fileTabTitle').textContent=currentFile.split('/').at(-1);
-  const md=currentFile.endsWith('.md');const js=currentFile.endsWith('.js')||currentFile.endsWith('.json');
-  $('fileTabIcon').textContent=md?'M':js?'JS':'Py';
-  $('fileTabIcon').className='file-icon '+(md?'markdown':js?'javascript':'python');
+  const md=currentFile.endsWith('.md');const [fileClass,fileIcon]=fileMeta(currentFile);
+  $('fileTabIcon').textContent=fileIcon;
+  $('fileTabIcon').className='file-icon '+fileClass;
   $('readOnlyFlag').textContent=editable?'可编辑':'只读';
   $('editorFoot').textContent=md?'Markdown · 只读':editable?'UTF-8 · 自动保存':'UTF-8 · 只读';
   document.querySelectorAll('.file-entry').forEach(el=>el.classList.toggle('active',el.dataset.file===currentFile));
