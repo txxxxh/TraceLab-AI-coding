@@ -91,6 +91,7 @@ function renderTask(){
   $('taskDialogTitle').textContent=session.task.title;
   $('taskRole').textContent=`${session.task.role} · ${session.task.level}`;
 }
+function fileMeta(path){return path.endsWith('.md')?['markdown','M']:path.endsWith('.js')||path.endsWith('.json')?['javascript','JS']:path.endsWith('.cpp')||path.endsWith('.cc')||path.endsWith('.hpp')?['cpp','C++']:path.endsWith('.c')||path.endsWith('.h')?['c','C']:['python','Py'];}
 function renderFileTree(){
   if(!session)return;
   const files=session.files||{};
@@ -114,7 +115,7 @@ function renderFileTree(){
     parts.slice(0,-1).forEach(part=>node=node.folders.get(part));
     node.files.push(path);
   });
-  const fileEntry=path=>{const name=path.split('/').at(-1);const md=name.endsWith('.md');const js=/\.(js|json|ts)$/.test(name);const cls=md?'markdown':js?'javascript':'python';const icon=md?'M':js?'JS':'Py';const active=path===currentFile?' active':'';const depth=path.split('/').length-1;return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(name)}</button>`;};
+  const fileEntry=path=>{const name=path.split('/').at(-1);const [cls,icon]=fileMeta(name);const active=path===currentFile?' active':'';const depth=path.split('/').length-1;return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${cls}">${icon}</span>${escapeHTML(name)}</button>`;};
   const folderEntry=node=>`<div class="tree-node"><button class="tree-folder" style="padding-left:${12+(node.path.split('/').length-1)*12}px" data-folder="${escapeHTML(node.path)}"><span class="folder-caret">▾</span><span>${escapeHTML(node.path.split('/').at(-1))}</span></button><div class="tree-children">${[...node.folders.values()].map(folderEntry).join('')}${node.files.map(fileEntry).join('')}</div></div>`;
   tree.innerHTML=`${root.files.map(fileEntry).join('')}${[...root.folders.values()].map(folderEntry).join('')}`;
   tree.querySelectorAll('.file-entry').forEach(el=>el.addEventListener('click',()=>changeFile(el.dataset.file)));
@@ -139,9 +140,9 @@ function renderFile() {
   $('codeEditor').value=session.files[currentFile] || '';
   $('codeEditor').readOnly=!editable;
   $('fileTabTitle').textContent=currentFile.split('/').at(-1);
-  const md=currentFile.endsWith('.md');const js=/\.(js|json|ts)$/.test(currentFile);
-  $('fileTabIcon').textContent=md?'M':js?'JS':'Py';
-  $('fileTabIcon').className='file-icon '+(md?'markdown':js?'javascript':'python');
+  const md=currentFile.endsWith('.md');const [fileClass,fileIcon]=fileMeta(currentFile);
+  $('fileTabIcon').textContent=fileIcon;
+  $('fileTabIcon').className='file-icon '+fileClass;
   $('readOnlyFlag').textContent=editable?'可编辑':'只读';
   $('editorFoot').textContent=editable?'UTF-8 · 自动保存':md?'Markdown · 只读':'UTF-8 · 只读';
   document.querySelectorAll('.file-entry').forEach(el=>el.classList.toggle('active',el.dataset.file===currentFile));
