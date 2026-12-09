@@ -9,7 +9,7 @@ os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
 os.environ["LLM_API_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app, db, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
+from app import app, db, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE, GCC_RUNNER_IMAGE  # noqa: E402
 
 client = TestClient(app)
 examiner_client = TestClient(app)
@@ -267,7 +267,7 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
 
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) == 17
+    assert len(tasks) == 19
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
@@ -306,6 +306,41 @@ def test_python_runner_preinstalls_numpy():
     assert PYTHON_RUNNER_IMAGE == "tracelab-python-runner:3.12-v1"
     assert "runner-requirements.txt" in content
     assert "numpy==" in dependencies
+
+
+def test_c_and_cpp_tasks_use_isolated_gcc_runner():
+    tasks = {task["id"]: task for task in client.get("/api/tasks").json()}
+    c_task = tasks["backend-c-sum"]
+    cpp_task = tasks["backend-cpp-unique"]
+    assert c_task["runtime"] == "c" and c_task["entry"]["file"].endswith(".c")
+    assert cpp_task["runtime"] == "cpp" and cpp_task["entry"]["file"].endswith(".cpp")
+    assert c_task["image"] == cpp_task["image"] == GCC_RUNNER_IMAGE
+    assert "hidden_tests" not in c_task and "hidden_tests" not in cpp_task
+    assert structural_check("long long sum_array(const int *v, size_t n) { return 0; }", "sum_array", "c")["status"] == "structural"
+    assert structural_check("std::vector<int> stable_unique(const std::vector<int>& v) { return v; }", "stable_unique", "cpp")["status"] == "structural"
+    assert "找不到" in structural_check("int main(void) { return 0; }", "sum_array", "c")["summary"]
+    dockerfile = Path(__file__).parents[1] / "runners" / "gcc" / "Dockerfile"
+    assert "gcc:14" in dockerfile.read_text(encoding="utf-8")
+
+
+def test_cpp_runner_uses_executable_tmpfs_and_parses_native_results(monkeypatch):
+    import app as app_module
+    from tasks import get_task
+
+    captured = {}
+
+    class Completed:
+        returncode = 0
+        stdout = "TRACELAB_RESULT 3 3\nTRACELAB_RESULT 3 3\n"
+        stderr = ""
+
+    monkeypatch.setattr(app_module.shutil, "which", lambda command: "/usr/bin/docker")
+    monkeypatch.setattr(app_module.subprocess, "run", lambda command, **kwargs: captured.setdefault("command", command) and Completed())
+    task = get_task("backend-cpp-unique")
+    result = isolated_tests(task, task["starter"])
+    assert result["status"] == "passed" and result["passed"] == result["total"] == 6
+    assert "--tmpfs=/tmp:rw,nosuid,size=16m" in captured["command"]
+    assert "g++" in captured["command"][-1]
 
 
 def test_docker_queue_never_exceeds_four_concurrent_slots():

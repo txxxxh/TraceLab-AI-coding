@@ -90,6 +90,7 @@ TEST_MAX_CONCURRENT = max(1, int(os.getenv("TEST_MAX_CONCURRENT", "4")))
 TEST_MAX_QUEUED = max(1, int(os.getenv("TEST_MAX_QUEUED", "32")))
 TEST_QUEUE_TIMEOUT = max(30, int(os.getenv("TEST_QUEUE_TIMEOUT", "180")))
 PYTHON_RUNNER_IMAGE = os.getenv("PYTHON_RUNNER_IMAGE", "tracelab-python-runner:3.12-v1")
+GCC_RUNNER_IMAGE = os.getenv("GCC_RUNNER_IMAGE", "tracelab-gcc-runner:14-v1")
 
 
 class DockerTestQueue:
@@ -1249,6 +1250,14 @@ def structural_check(code, entry_function, runtime="python"):
         if not re.search(pattern, code):
             return {"status": "structural", "summary": f"结构校验：找不到 {entry_function} 函数/类。未执行测试。", "passed": None, "total": None, "output": ""}
         return {"status": "structural", "summary": "入口函数检查通过。但 Docker 不可用，未实际运行任何测试。", "passed": None, "total": None, "output": ""}
+    if runtime in ("c", "cpp"):
+        # Compiling untrusted source on the host would bypass Docker isolation,
+        # so the fallback deliberately performs a structure-only check.
+        pattern = rf"\b{re.escape(entry_function)}\s*\("
+        if not re.search(pattern, code):
+            return {"status": "structural", "summary": f"结构校验：找不到 {entry_function} 函数。未执行测试。", "passed": None, "total": None, "output": ""}
+        language = "C++" if runtime == "cpp" else "C"
+        return {"status": "structural", "summary": f"{language} 入口函数检查通过。但 Docker 不可用，未实际编译或运行测试。", "passed": None, "total": None, "output": ""}
     try:
         tree = ast.parse(code)
     except SyntaxError as ex:
@@ -1288,12 +1297,15 @@ def isolated_tests(task, files):
         hidden.parent.mkdir(parents=True, exist_ok=True)
         hidden.write_text(task["hidden_tests"], encoding="utf-8")
         # IMPORTANT: no host subprocess of candidate code. Container requires local Docker daemon.
-        image = task.get("image", PYTHON_RUNNER_IMAGE if runtime == "python" else "node:22-slim")
+        default_images = {"python": PYTHON_RUNNER_IMAGE, "node": "node:22-slim",
+                          "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
+        image = task.get("image", default_images.get(runtime, PYTHON_RUNNER_IMAGE))
         test_command = task.get("test_command", ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"])
+        tmpfs_options = "/tmp:rw,nosuid,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
         cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
-               "--user=65534:65534", "--tmpfs=/tmp:rw,nosuid,noexec,size=16m",
+               "--user=65534:65534", f"--tmpfs={tmpfs_options}",
                "--mount", f"type=bind,src={work},dst=/workspace,readonly",
                "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
                image, *test_command]
@@ -1311,6 +1323,10 @@ def isolated_tests(task, files):
             pass_match = re.search(r"# pass (\d+)", output)
             total = int(total_match.group(1)) if total_match else None
             passed = int(pass_match.group(1)) if pass_match else None
+        elif runtime in ("c", "cpp"):
+            native_results = re.findall(r"TRACELAB_RESULT\s+(\d+)\s+(\d+)", output)
+            passed = sum(int(item[0]) for item in native_results) if native_results else 0
+            total = task.get("test_count") or (sum(int(item[1]) for item in native_results) if native_results else None)
         else:
             matches = re.search(r"Ran (\d+) tests? in", output)
             total = int(matches.group(1)) if matches else None
@@ -1322,7 +1338,7 @@ def isolated_tests(task, files):
             if p.returncode != 0 and not fail_match and total is not None:
                 passed = 0
         if total is None:
-            hint = ("请先运行 ./start.sh 构建评测镜像。" if runtime == "python"
+            hint = ("请先运行 ./start.sh 构建评测镜像。" if runtime in ("python", "c", "cpp")
                     else f"请先拉取 {image} 镜像。")
             return {"status": "runner_error", "summary": f"Docker 启动失败或测试无法执行，{hint}", "passed": None, "total": None, "output": output}
         return {"status": "passed" if p.returncode == 0 else "failed",
