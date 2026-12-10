@@ -1729,7 +1729,7 @@ def score_session(events, result, notes, role=None):
                              "agent": agent_max, "quality": quality_max},
             "quality_label": "产品判断与方案质量" if product_role else "工程质量",
             "details": details,
-            "remark": ("代码与过程自动分最多 50 分；原型、风险取舍、证据质量和产品决策共 50 分须由考官阅读工作区文件和分析笔记后人工评审。自动分不得替代正式招聘判断。"
+            "remark": ("代码与过程自动分最多 50 分。产品判断人工评审 50 分：问题定义与业务目标 15 分、风险与取舍 15 分、证据与验证计划 10 分、方案可执行性与表达 10 分。考官须阅读全部工作区文件和分析笔记；自动分不得替代正式招聘判断。"
                        if product_role else
                        "结果分需 Docker 真正执行测试；模拟 Agent 不能计为真实 AI 协作分；过程与协作的规则分仅供证据初评。工程质量 10 分待人工复核，不应用于正式招聘决定。")}
 
