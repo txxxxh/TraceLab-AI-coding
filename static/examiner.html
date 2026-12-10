@@ -40,7 +40,7 @@
         </div>
         <div id="liveTab" class="monitor-tab">
           <div class="examiner-grid">
-            <section class="card-base examiner-code-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>当前代码</h3><p id="codeFileLabel">当前代码 · 只读实时镜像</p></div></div><span id="codeSync" class="save-status">已同步</span></div><pre id="liveCode" class="live-code"></pre></section>
+            <section class="card-base examiner-code-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>工作区文件</h3><p id="codeFileLabel">当前文件 · 只读实时镜像</p></div></div><span id="codeSync" class="save-status">已同步</span></div><select id="reviewFileSelect" aria-label="选择工作区文件"></select><pre id="liveCode" class="live-code"></pre></section>
             <section class="card-base examiner-side-card"><div class="card-head"><div class="section-heading"><span class="head-icon amber">✎</span><div><h3>分析笔记</h3><p>候选人的推理与验证记录</p></div></div></div><div id="liveNotes" class="live-notes">尚未填写分析笔记</div></section>
             <section class="card-base examiner-chat-card"><div class="card-head"><div class="section-heading"><span class="head-icon purple">✦</span><div><h3>AI 协作记录</h3><p>Prompt 与模型回复</p></div></div></div><div id="liveChat" class="examiner-chat"></div></section>
             <section class="card-base examiner-test-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">▷</span><div><h3>最近测试</h3><p>隔离执行结果</p></div></div></div><div id="liveTest" class="live-test">尚未运行测试</div></section>

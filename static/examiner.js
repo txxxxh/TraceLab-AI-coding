@@ -40,7 +40,7 @@ function renderDetail(){
   controls.querySelectorAll('button').forEach(button=>button.onclick=()=>controlExam(button.dataset.action));
   $('metricEvents').textContent=events.length;$('metricEdits').textContent=events.filter(e=>e.type==='code_edited').length;$('metricAI').textContent=`${selected.ai_used}/${selected.ai_limit}`;
   $('metricTests').textContent=selected.last_result?.total?`${selected.last_result.passed}/${selected.last_result.total}`:'未运行';
-  $('liveCode').textContent=selected.files[selected.task.editable[0]]||'';$('codeFileLabel').textContent=`${selected.task.editable[0]} · 只读实时镜像`;$('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
+  const picker=$('reviewFileSelect');const reviewFiles=Object.keys(selected.files||{});const priorFile=picker.value;picker.innerHTML=reviewFiles.map(path=>`<option value="${escapeHTML(path)}">${escapeHTML(path)}</option>`).join('');picker.value=reviewFiles.includes(priorFile)?priorFile:selected.task.editable[0];const showReviewFile=()=>{$('liveCode').textContent=selected.files[picker.value]??'';$('codeFileLabel').textContent=`${picker.value} · 只读实时镜像`;};picker.onchange=showReviewFile;showReviewFile();$('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
   const test=selected.last_result;$('liveTest').innerHTML=test?`<div class="test-result-title">${escapeHTML(test.summary)}</div>${escapeHTML(test.output||'没有详细输出')}`:'尚未运行测试';
   $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);$('examinerReport').innerHTML=renderReport(selected);
   $('codeSync').textContent=`已同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
