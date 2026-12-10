@@ -18,6 +18,7 @@ ROLE_TYPE_PREF = {
     "后端工程师": {"bug-fix": 3, "feature": 2, "algorithm": 1},
     "LLM 工程师": {"feature": 3, "bug-fix": 2, "algorithm": 1},
     "Research Scientist": {"algorithm": 3, "feature": 2, "bug-fix": 1},
+    "AI 产品经理": {"feature": 3, "bug-fix": 2, "algorithm": 1},
 }
 
 _TASKS = []
