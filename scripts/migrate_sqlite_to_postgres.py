@@ -18,7 +18,8 @@ if not target_url.startswith(("postgresql://", "postgres://")):
 # Importing app creates/updates the target schema using the same production definitions.
 import app  # noqa: E402,F401
 
-tables = ("users", "auth_sessions", "sessions", "events", "test_jobs")
+tables = ("users", "auth_sessions", "question_tasks", "question_task_versions",
+          "sessions", "events", "test_jobs")
 source = sqlite3.connect(source_path)
 source.row_factory = sqlite3.Row
 with psycopg.connect(target_url) as target:
@@ -33,7 +34,16 @@ with psycopg.connect(target_url) as target:
         placeholders = ",".join("%s" for _ in columns)
         names = ",".join(columns)
         updates = ",".join(f"{name}=EXCLUDED.{name}" for name in columns if name not in ("id", "token_hash", "session_id"))
-        key = "token_hash" if table == "auth_sessions" else "session_id" if table == "test_jobs" else "id"
+        if table == "auth_sessions":
+            key = "token_hash"
+        elif table == "test_jobs":
+            key = "session_id"
+        elif table == "question_tasks":
+            key = "task_id"
+        elif table == "question_task_versions":
+            key = "task_id,version"
+        else:
+            key = "id"
         query = f"INSERT INTO {table} ({names}) VALUES ({placeholders}) ON CONFLICT ({key}) DO UPDATE SET {updates}"
         with target.cursor() as cursor:
             cursor.executemany(query, [tuple(row[name] for name in columns) for row in rows])
