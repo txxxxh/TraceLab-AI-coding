@@ -226,13 +226,35 @@ def seed_task_bank(conn):
     for task in TASKS:
         task_id = task["id"]
         timestamp = now()
+        definition = json.dumps(task, ensure_ascii=False)
+        existing = conn.execute(
+            "SELECT current_version FROM question_tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if existing:
+            current = conn.execute("""SELECT definition,created_by_user_id
+                FROM question_task_versions WHERE task_id=? AND version=?""",
+                (task_id, existing["current_version"])).fetchone()
+            # Examiner edits remain authoritative. Built-in changes create a new
+            # version so existing exams keep their original task definition.
+            if current and current["created_by_user_id"] is None and json.loads(current["definition"]) != task:
+                version = existing["current_version"] + 1
+                conn.execute("""INSERT INTO question_task_versions
+                    (task_id,version,definition,created_at,created_by_user_id) VALUES(?,?,?,?,NULL)
+                    ON CONFLICT(task_id,version) DO NOTHING""",
+                    (task_id, version, definition, timestamp))
+                conn.execute("""UPDATE question_tasks SET current_version=?,updated_at=?
+                    WHERE task_id=? AND current_version=? AND EXISTS (
+                        SELECT 1 FROM question_task_versions WHERE task_id=? AND version=?
+                        AND definition=? AND created_by_user_id IS NULL)""",
+                    (version, timestamp, task_id, existing["current_version"], task_id, version, definition))
+            continue
         conn.execute("""INSERT INTO question_tasks
             (task_id,current_version,active,created_at,updated_at) VALUES(?,1,1,?,?)
             ON CONFLICT(task_id) DO NOTHING""", (task_id, timestamp, timestamp))
         conn.execute("""INSERT INTO question_task_versions
             (task_id,version,definition,created_at,created_by_user_id) VALUES(?,1,?,?,NULL)
             ON CONFLICT(task_id,version) DO NOTHING""",
-            (task_id, json.dumps(task, ensure_ascii=False), timestamp))
+            (task_id, definition, timestamp))
 
 
 class PostgresConnection:
