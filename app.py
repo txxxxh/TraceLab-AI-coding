@@ -233,6 +233,23 @@ def seed_task_bank(conn):
             (task_id,version,definition,created_at,created_by_user_id) VALUES(?,1,?,?,NULL)
             ON CONFLICT(task_id,version) DO NOTHING""",
             (task_id, json.dumps(task, ensure_ascii=False), timestamp))
+        if not task_id.startswith("ai-pm-"):
+            continue
+        current = conn.execute("""SELECT t.current_version,t.active,v.definition,v.created_by_user_id
+            FROM question_tasks t JOIN question_task_versions v
+            ON v.task_id=t.task_id AND v.version=t.current_version
+            WHERE t.task_id=?""", (task_id,)).fetchone()
+        if (not current or not current["active"] or current["created_by_user_id"] is not None
+                or json.loads(current["definition"]) == task):
+            continue
+        new_version = current["current_version"] + 1
+        conn.execute("""INSERT INTO question_task_versions
+            (task_id,version,definition,created_at,created_by_user_id) VALUES(?,?,?,?,NULL)
+            ON CONFLICT(task_id,version) DO NOTHING""",
+            (task_id, new_version, json.dumps(task, ensure_ascii=False), timestamp))
+        conn.execute("""UPDATE question_tasks SET current_version=?,updated_at=?
+            WHERE task_id=? AND current_version=?""",
+            (new_version, timestamp, task_id, current["current_version"]))
 
 
 class PostgresConnection:
