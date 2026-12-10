@@ -194,6 +194,16 @@
 .notes-panel textarea { height: 64px; min-height: 64px; resize: none; overflow: auto; }
 .agent-pane { display: flex; flex-direction: column; min-width: 0; }
 .agent-chat { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+.bubble.bot.streaming .bubble-body::after {
+  content: '▍';
+  display: inline-block;
+  margin-left: 2px;
+  color: #75beff;
+  animation: agent-cursor-blink 1s steps(1) infinite;
+}
+@keyframes agent-cursor-blink {
+  50% { opacity: 0; }
+}
 
 .workbench-statusbar {
   display: flex;

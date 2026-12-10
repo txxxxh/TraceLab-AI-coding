@@ -554,3 +554,152 @@ def test_candidate_terminal_uses_visible_snapshot_and_stays_in_workspace(monkeyp
     assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "pwd\nls"}).status_code == 422
     assert examiner_client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls"}).status_code == 403
     assert any(item["type"] == "terminal_command" for item in client.get(f"/api/sessions/{sid}").json()["events"])
+
+
+def parse_sse_events(raw_text):
+    import json
+
+    events = []
+    for block in raw_text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_agent_stream_demo_mode_emits_sse_chunks_and_persists_events(monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    sid = client.post("/api/sessions").json()["id"]
+    with client.stream("POST", f"/api/sessions/{sid}/agent/stream", json={"prompt": "怎么定位精度错误？"}) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        body = "".join(resp.iter_text())
+
+    events = parse_sse_events(body)
+    assert events[0] == ("start", {"mode": "demo", "model": None})
+    deltas = [payload["content"] for name, payload in events if name == "delta"]
+    assert len(deltas) >= 2
+    assert events[-1][0] == "done"
+    done = events[-1][1]
+    assert done["mode"] == "demo"
+    assert done["model"] is None
+    assert done["answer"] == "".join(deltas)
+
+    latest = client.get(f"/api/sessions/{sid}").json()
+    assert latest["ai_used"] == 1
+    prompts = [ev for ev in latest["events"] if ev["type"] == "agent_prompt"]
+    replies = [ev for ev in latest["events"] if ev["type"] == "agent_reply"]
+    assert len(prompts) == 1 and prompts[0]["detail"]["prompt"] == "怎么定位精度错误？"
+    assert len(replies) == 1 and replies[0]["detail"]["answer"] == done["answer"]
+    assert replies[0]["detail"]["mode"] == "demo"
+
+
+def test_agent_stream_live_qwen_mocked_parses_sse_usage_and_hides_key(monkeypatch):
+    import json
+    import httpx
+    import app as server
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
+    monkeypatch.setenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    seen = []
+
+    def handler(request):
+        assert str(request.url) == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer sk-test-secret-never-publish"
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        assert payload["stream_options"] == {"include_usage": True}
+        assert payload["model"] == "qwen-flash"
+        seen.append(payload)
+        sse_body = (
+            'data: {"choices":[{"delta":{"content":"先检查 "}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"Decimal 边界。"}}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":12,"total_tokens":62}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body.encode("utf-8"))
+
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda *a, **kw: original_async_client(*a, transport=httpx.MockTransport(handler), **kw))
+
+    sid = client.post("/api/sessions").json()["id"]
+    with client.stream("POST", f"/api/sessions/{sid}/agent/stream", json={"prompt": "为什么会有精度误差？"}) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        raw = "".join(resp.iter_text())
+
+    assert "sk-test-secret-never-publish" not in raw
+    assert len(seen) == 1
+    events = parse_sse_events(raw)
+    assert events[0] == ("start", {"mode": "live", "model": "qwen-flash"})
+    deltas = [payload["content"] for name, payload in events if name == "delta"]
+    assert deltas == ["先检查 ", "Decimal 边界。"]
+    assert events[-1] == ("done", {
+        "answer": "先检查 Decimal 边界。",
+        "mode": "live",
+        "model": "qwen-flash",
+        "usage": {"prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62},
+    })
+
+    latest = client.get(f"/api/sessions/{sid}").json()
+    replies = [ev for ev in latest["events"] if ev["type"] == "agent_reply"]
+    assert len(replies) == 1
+    assert replies[0]["detail"]["answer"] == "先检查 Decimal 边界。"
+    assert replies[0]["detail"]["mode"] == "live"
+    assert replies[0]["detail"]["usage"]["total_tokens"] == 62
+
+
+def test_agent_stream_upstream_error_emits_error_event_without_leaking_key(monkeypatch):
+    import httpx
+    import app as server
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        server.httpx,
+        "AsyncClient",
+        lambda *a, **kw: original_async_client(
+            *a,
+            transport=httpx.MockTransport(lambda req: httpx.Response(401, text="SECRET sk-test-secret-never-publish")),
+            **kw,
+        ),
+    )
+
+    sid = client.post("/api/sessions").json()["id"]
+    with client.stream("POST", f"/api/sessions/{sid}/agent/stream", json={"prompt": "请帮我分析"}) as resp:
+        assert resp.status_code == 200
+        raw = "".join(resp.iter_text())
+
+    assert "sk-test-" not in raw
+    events = parse_sse_events(raw)
+    assert events[0] == ("start", {"mode": "live", "model": "qwen-flash"})
+    assert events[-1][0] == "error"
+    assert events[-1][1]["status"] == 502
+    assert "401" in events[-1][1]["detail"]
+    assert "地域" in events[-1][1]["detail"]
+
+    latest = client.get(f"/api/sessions/{sid}").json()
+    assert sum(1 for ev in latest["events"] if ev["type"] == "agent_prompt") == 1
+    assert sum(1 for ev in latest["events"] if ev["type"] == "agent_reply") == 0
+
+
+def test_agent_stream_enforces_ai_limit_active_state_and_role():
+    exam = examiner_client.post("/api/exams", json={
+        "task_id": "backend-decimal-fix", "duration_minutes": 30, "ai_limit": 0, "max_attempts": 1,
+    }).json()
+    sid = client.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()["id"]
+    assert client.post(f"/api/sessions/{sid}/agent/stream", json={"prompt": "提示"}).status_code == 429
+    assert examiner_client.post(f"/api/sessions/{sid}/agent/stream", json={"prompt": "提示"}).status_code == 403
+
+    active_sid = client.post("/api/sessions").json()["id"]
+    assert client.post(f"/api/sessions/{active_sid}/submit").status_code == 200
+    assert client.post(f"/api/sessions/{active_sid}/agent/stream", json={"prompt": "提交后提问"}).status_code == 409

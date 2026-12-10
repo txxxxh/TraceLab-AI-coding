@@ -1,5 +1,6 @@
 """TraceLab AI Coding exam platform with SQLite/PostgreSQL and Redis fallback."""
 import ast
+import asyncio
 import hashlib
 import hmac
 import difflib
@@ -20,7 +21,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -1496,6 +1497,41 @@ def demo_agent_reply(prompt):
     return "【模拟 Agent】先归纳需求与边界条件：空订单、非法折扣、负金额、0.05 打九折、超大金额。你可以先运行测试，形成假设后只修改核心函数，再用测试验证。此回复不代表实际调用了大模型。"
 
 
+def qwen_http_error_detail(status):
+    explanations = {
+        400: "请求参数或模型名称有误，请检查 .env 的 LLM_MODEL。",
+        401: "API Key 错误，或 Key 与 API 地址的地域不匹配。",
+        402: "账号计费或余额存在问题，请检查百炼控制台。",
+        403: "该 Key 没有权限调用模型，请检查模型授权。",
+        404: "模型或接口地址不存在，请检查模型名称和 LLM_BASE_URL。",
+        429: "请求过于频繁或触发限流，请稍后重试。",
+    }
+    return f"千问 API 返回 {status}：{explanations.get(status, '请检查百炼控制台和模型配置。')}"
+
+
+def extract_token_usage(usage):
+    if not isinstance(usage, dict):
+        return {}
+    return {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if isinstance(usage.get(k), int)}
+
+
+def build_agent_messages(prompt, code, notes, task):
+    readme = task["starter"].get("README.md", "")
+    return [
+        {"role": "system", "content": (
+            "你是 AI Coding 考试中的编程助手，擅长 Python 调试与代码理解。"
+            "根据题目和候选人的当前代码回答问题，帮助形成假设、提出验证策略。"
+            "不会自动执行测试、修改文件或访问候选人本地文件系统。"
+            "不能声称已经执行未执行的代码。用中文简洁回答。")},
+        {"role": "user", "content": f"题目要求:\n{readme[:2200]}\n当前代码:\n{code[:12000]}\n候选人分析:\n{notes[:1000]}\n问题:\n{prompt}"},
+    ]
+
+
+def sse_event(event_name, payload):
+    return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 async def call_qwen(messages, max_tokens=900):
     """Server-side Alibaba Cloud Bailian Chat Completions request.
 
@@ -1521,21 +1557,9 @@ async def call_qwen(messages, max_tokens=900):
             answer = body["choices"][0]["message"]["content"]
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Empty model response")
-            usage = body.get("usage") or {}
-            token_usage = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
-                           if isinstance(usage.get(k), int)} if isinstance(usage, dict) else {}
-            return answer[:10000], token_usage
+            return answer[:10000], extract_token_usage(body.get("usage"))
     except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        explanations = {
-            400: "请求参数或模型名称有误，请检查 .env 的 LLM_MODEL。",
-            401: "API Key 错误，或 Key 与 API 地址的地域不匹配。",
-            402: "账号计费或余额存在问题，请检查百炼控制台。",
-            403: "该 Key 没有权限调用模型，请检查模型授权。",
-            404: "模型或接口地址不存在，请检查模型名称和 LLM_BASE_URL。",
-            429: "请求过于频繁或触发限流，请稍后重试。",
-        }
-        raise HTTPException(502, f"千问 API 返回 {status}：{explanations.get(status, '请检查百炼控制台和模型配置。')}") from exc
+        raise HTTPException(502, qwen_http_error_detail(exc.response.status_code)) from exc
     except httpx.TimeoutException as exc:
         raise HTTPException(504, "千问 API 请求超时。请检查网络后重试。") from exc
     except (httpx.RequestError, KeyError, IndexError, ValueError, TypeError) as exc:
@@ -1543,17 +1567,73 @@ async def call_qwen(messages, max_tokens=900):
         raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
 
 
+async def stream_qwen(messages, max_tokens=900):
+    """Stream Server-Sent Events deltas from Bailian Chat Completions API."""
+    config = llm_settings()
+    if not config["api_key"]:
+        raise HTTPException(400, "没有配置 API Key。请在项目根目录 .env 的 LLM_API_KEY 填入百炼密钥，然后重启服务。")
+    headers = {"Authorization": f"Bearer {config['api_key']}"}
+    payload = {
+        "model": config["model"],
+        "temperature": 0.3,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": messages,
+    }
+    total_chars = 0
+    token_usage = {}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, read=60.0), trust_env=True) as client:
+            async with client.stream("POST", config["base_url"] + "/chat/completions", headers=headers, json=payload) as response:
+                response.raise_for_status()
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    chunk = json.loads(data_str)
+                    usage = extract_token_usage(chunk.get("usage"))
+                    if usage:
+                        token_usage = usage
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if isinstance(delta, str) and delta and total_chars < 10000:
+                        piece = delta[:10000 - total_chars]
+                        total_chars += len(piece)
+                        yield ("delta", piece)
+        if total_chars == 0:
+            raise ValueError("Empty model response")
+        yield ("usage", token_usage)
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, qwen_http_error_detail(exc.response.status_code)) from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "千问 API 请求超时。请检查网络后重试。") from exc
+    except (httpx.RequestError, KeyError, IndexError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        # Never include provider response bodies, request headers or API key.
+        raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
+
+
+async def stream_demo_agent_reply(prompt):
+    answer = demo_agent_reply(prompt)
+    chunk_size = 12
+    for index in range(0, len(answer), chunk_size):
+        yield ("delta", answer[index:index + chunk_size])
+        await asyncio.sleep(0.015)
+    yield ("usage", {})
+
+
 async def live_agent_reply(prompt, code, notes, task):
-    readme = task["starter"].get("README.md", "")
-    messages = [
-        {"role": "system", "content": (
-            "你是 AI Coding 考试中的编程助手，擅长 Python 调试与代码理解。"
-            "根据题目和候选人的当前代码回答问题，帮助形成假设、提出验证策略。"
-            "不会自动执行测试、修改文件或访问候选人本地文件系统。"
-            "不能声称已经执行未执行的代码。用中文简洁回答。")},
-        {"role": "user", "content": f"题目要求:\n{readme[:2200]}\n当前代码:\n{code[:12000]}\n候选人分析:\n{notes[:1000]}\n问题:\n{prompt}"},
-    ]
-    return await call_qwen(messages)
+    return await call_qwen(build_agent_messages(prompt, code, notes, task))
+
+
+async def stream_live_agent_reply(prompt, code, notes, task):
+    async for item in stream_qwen(build_agent_messages(prompt, code, notes, task)):
+        yield item
 
 
 @app.post("/api/llm/check")
@@ -1590,6 +1670,54 @@ async def ask_agent(sid: str, data: AgentPrompt, request: Request):
     return {"answer": answer, "mode": mode,
             "model": llm_settings()["model"] if mode == "live" else None,
             "usage": usage}
+
+
+@app.post("/api/sessions/{sid}/agent/stream")
+async def ask_agent_stream(sid: str, data: AgentPrompt, request: Request):
+    r, _ = authorize_session(request, sid)
+    require_active(r)
+    used = sum(1 for item in timeline(sid) if item["type"] == "agent_prompt")
+    if used >= r["ai_limit"]:
+        raise HTTPException(429, f"AI 使用次数已达到考官设置的上限（{r['ai_limit']} 次）")
+    files = json.loads(r["files"])
+    task = task_for(r["task_id"], r["task_version"])
+    mode = agent_mode()
+    model = llm_settings()["model"] if mode == "live" else None
+    code = files.get(task["entry"]["file"], "")
+    notes = r["notes"]
+    # Record prompt before calling provider, including failures, for accountability.
+    with db() as conn:
+        event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode})
+
+    async def event_stream():
+        yield sse_event("start", {"mode": mode, "model": model})
+        chunks = []
+        usage = {}
+        source = stream_live_agent_reply(data.prompt, code, notes, task) if mode == "live" else stream_demo_agent_reply(data.prompt)
+        try:
+            async for kind, value in source:
+                if kind == "delta":
+                    chunks.append(value)
+                    yield sse_event("delta", {"content": value})
+                elif kind == "usage":
+                    usage = value
+            answer = "".join(chunks)
+            if not answer.strip():
+                raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。")
+            with db() as conn:
+                event(conn, sid, "agent_reply", {"answer": answer, "mode": mode,
+                                                 "model": model, "usage": usage})
+            yield sse_event("done", {"answer": answer, "mode": mode, "model": model, "usage": usage})
+        except HTTPException as exc:
+            yield sse_event("error", {"detail": exc.detail, "status": exc.status_code})
+        except Exception:
+            yield sse_event("error", {"detail": "Agent 流式输出失败，请稍后重试。", "status": 502})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 def structural_check(code, entry_function, runtime="python"):

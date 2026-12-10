@@ -19,6 +19,7 @@ let terminalCwd = '';
 let terminalHistory = [];
 let terminalHistoryIndex = 0;
 let terminalBusy = false;
+let agentStreaming = false;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -70,8 +71,8 @@ function updateHeader() {
   }
   $('submitBtn').disabled = !session||session.status==='submitted';
   const locked=!session||session.status!=='active'||timeIsUp();
-  $('sendPrompt').disabled = locked||session.ai_used>=session.ai_limit;
-  $('agentPrompt').disabled = locked||session.ai_used>=session.ai_limit;
+  $('sendPrompt').disabled = locked||agentStreaming||session.ai_used>=session.ai_limit;
+  $('agentPrompt').disabled = locked||agentStreaming||session.ai_used>=session.ai_limit;
   $('analysisNotes').readOnly = locked;
   $('runTestsBtn').disabled = locked;
   $('terminalInput').disabled = locked || terminalBusy;
@@ -84,7 +85,7 @@ function updateHeader() {
   }
   $('newFolderBtn').disabled=locked;
   $('newFileBtn').disabled=locked;
-  document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=locked||session.ai_used>=session.ai_limit);
+  document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=locked||agentStreaming||session.ai_used>=session.ai_limit);
   clock();
 }
 function countLines(){const editor=$('codeEditor'); const n=editor.value.split('\n').length;$('lineGutter').textContent=Array.from({length:n},(_,i)=>i+1).join('\n');}
@@ -369,13 +370,110 @@ async function runTests(){
   try{await flushAll();const request=api(`/sessions/${session.id}/tests`,{method:'POST'});monitorTestQueue(button,monitorToken);const result=await request;await refresh();showConsole(result);const waited=result.queue_wait_seconds>0.1?`（排队 ${result.queue_wait_seconds}s）`:'';notify(result.summary+waited);}
   catch(e){notify('测试失败：'+e.message)}finally{testQueueMonitorToken++;button.textContent='运行测试';updateHeader();}
 }
+function agentBubbleLabel(mode, model){
+  return mode==='demo'?'✦ DEMO AGENT':`✦ 千问 · ${model || 'qwen-flash'}`;
+}
+function appendStreamingBubbles(prompt){
+  const chat=$('agentChat');
+  const starter=chat.querySelector('.chat-start');
+  if(starter)starter.remove();
+  const userBubble=document.createElement('div');
+  userBubble.className='bubble user';
+  const userLabel=document.createElement('div');
+  userLabel.className='bubble-label';
+  userLabel.textContent='YOU';
+  const userBody=document.createElement('div');
+  userBody.className='bubble-body';
+  userBody.textContent=prompt;
+  userBubble.append(userLabel,userBody);
+
+  const botBubble=document.createElement('div');
+  botBubble.className='bubble bot streaming';
+  const botLabel=document.createElement('div');
+  botLabel.className='bubble-label';
+  botLabel.textContent=agentBubbleLabel(session?.agent_mode||'demo',session?.agent_model);
+  const botBody=document.createElement('div');
+  botBody.className='bubble-body';
+  botBubble.append(botLabel,botBody);
+
+  chat.append(userBubble,botBubble);
+  chat.scrollTop=chat.scrollHeight;
+  return {bubbleEl:botBubble,labelEl:botLabel,bodyEl:botBody};
+}
+function parseSseBlock(block){
+  let eventName='message';
+  const dataLines=[];
+  for(const rawLine of block.split(/\r?\n/)){
+    if(!rawLine||rawLine.startsWith(':'))continue;
+    if(rawLine.startsWith('event:'))eventName=rawLine.slice(6).trim();
+    else if(rawLine.startsWith('data:'))dataLines.push(rawLine.slice(5).trimStart());
+  }
+  if(!dataLines.length)return null;
+  return {event:eventName,data:JSON.parse(dataLines.join('\n'))};
+}
+async function consumeAgentStream(path, payload, handlers){
+  const resp=await fetch(API+path,{
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),'Accept':'text/event-stream'},
+    body:JSON.stringify(payload),
+  });
+  if(!resp.ok){
+    let body={};
+    try{body=await resp.json();}catch(e){body={};}
+    if(resp.status===401){location.href='/login';throw new Error('请先登录');}
+    if(resp.status===403){location.href='/examiner';throw new Error(typeof body.detail==='string'?body.detail:'无权访问');}
+    throw new Error(typeof body.detail==='string'?body.detail:`请求失败：${resp.status}`);
+  }
+  let finished=false;
+  const dispatch=(block)=>{
+    const parsed=parseSseBlock(block);
+    if(!parsed)return;
+    if(parsed.event==='start')handlers.onStart?.(parsed.data);
+    else if(parsed.event==='delta')handlers.onDelta?.(parsed.data);
+    else if(parsed.event==='done'){finished=true;handlers.onDone?.(parsed.data);}
+    else if(parsed.event==='error')throw new Error(parsed.data?.detail||'Agent 流式输出失败');
+  };
+  if(!resp.body){
+    const text=await resp.text();
+    for(const block of text.split(/\r?\n\r?\n/))dispatch(block);
+    if(!finished)throw new Error('连接已中断，未收到完整回复');
+    return;
+  }
+  const reader=resp.body.getReader();
+  const decoder=new TextDecoder('utf-8');
+  let buffer='';
+  while(true){
+    const {value,done}=await reader.read();
+    buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});
+    const parts=buffer.split(/\r?\n\r?\n/);
+    buffer=parts.pop()||'';
+    for(const part of parts)dispatch(part);
+    if(done)break;
+  }
+  if(buffer.trim())dispatch(buffer);
+  if(!finished)throw new Error('连接已中断，未收到完整回复');
+}
 async function sendPrompt(){
-  if(!session||session.status!=='active')return;
+  if(!session||session.status!=='active'||agentStreaming)return;
   const field=$('agentPrompt');const prompt=field.value.trim();if(!prompt)return;
-  field.value='';$('sendPrompt').disabled=true;
-  try{await flushAll();await api(`/sessions/${session.id}/agent`,{method:'POST',body:JSON.stringify({prompt})});await refresh();drawChat();}
+  field.value='';agentStreaming=true;updateHeader();
+  const streamUI=appendStreamingBubbles(prompt);
+  try{
+    await flushAll();
+    await consumeAgentStream(`/sessions/${session.id}/agent/stream`,{prompt},{
+      onStart:(data)=>{streamUI.labelEl.textContent=agentBubbleLabel(data.mode,data.model);},
+      onDelta:(data)=>{
+        if(data.content){
+          streamUI.bodyEl.textContent+=data.content;
+          $('agentChat').scrollTop=$('agentChat').scrollHeight;
+        }
+      },
+      onDone:()=>{streamUI.bubbleEl.classList.remove('streaming');},
+    });
+    await refresh();drawChat();
+  }
   catch(e){notify('Agent 请求失败：'+e.message);await refresh();drawChat();}
-  finally{updateHeader();}
+  finally{agentStreaming=false;updateHeader();}
 }
 function confirmDialog(title,msg,action){
   submitConfirmAction=action;$('confirmTitle').textContent=title;$('confirmMessage').textContent=msg;$('confirmOverlay').classList.remove('hidden');
