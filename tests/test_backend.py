@@ -61,6 +61,16 @@ def test_lifecycle_and_events():
     assert len(submitted["events"]) >= 6
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "x"}).status_code == 409
 
+def test_harness_api_runs_and_exposes_events():
+    sid=client.post('/api/sessions').json()['id']
+    response=client.post('/api/harness/runs',json={'session_id':sid,'actions':[{'action':'list_files'},{'action':'finish_task','arguments':{'summary':'verified'}}]})
+    assert response.status_code==200; run_id=response.json()['run_id']; deadline=time.time()+3
+    while time.time()<deadline:
+        state=client.get(f'/api/harness/runs/{run_id}').json()
+        if state['status'] in {'completed','failed','aborted','timeout'}: break
+        time.sleep(.02)
+    assert state['status']=='completed'; assert any(e['type']=='tool_finished' for e in state['events'])
+
 
 def test_candidate_workspace_can_create_nested_files_and_folders():
     session = client.post("/api/sessions").json()
@@ -294,6 +304,7 @@ def test_qwen_live_api_mocked_and_key_is_not_exposed(monkeypatch):
 
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
     monkeypatch.setenv("LLM_MODEL", "qwen-flash")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
     monkeypatch.setenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
     seen = []
 
@@ -334,6 +345,7 @@ def test_qwen_401_reports_guidance_without_key(monkeypatch):
     import httpx
     import app as server
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
     real_async_client = httpx.AsyncClient
     monkeypatch.setattr(server.httpx, "AsyncClient", lambda *a, **kw: real_async_client(*a,
         transport=httpx.MockTransport(lambda req: httpx.Response(401, text="SECRET sk-test-secret-never-publish")), **kw))
@@ -609,6 +621,7 @@ def test_agent_stream_live_qwen_mocked_parses_sse_usage_and_hides_key(monkeypatc
 
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
     monkeypatch.setenv("LLM_MODEL", "qwen-flash")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
     monkeypatch.setenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
     seen = []
 
@@ -663,6 +676,7 @@ def test_agent_stream_upstream_error_emits_error_event_without_leaking_key(monke
     import app as server
 
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-never-publish")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
     original_async_client = httpx.AsyncClient
     monkeypatch.setattr(
         server.httpx,
@@ -703,3 +717,84 @@ def test_agent_stream_enforces_ai_limit_active_state_and_role():
     active_sid = client.post("/api/sessions").json()["id"]
     assert client.post(f"/api/sessions/{active_sid}/submit").status_code == 200
     assert client.post(f"/api/sessions/{active_sid}/agent/stream", json={"prompt": "提交后提问"}).status_code == 409
+
+
+def test_qwen_controller_parse_action():
+    import app as app_module
+    ctrl = app_module.QwenModelController
+    assert ctrl._parse_action('{"action":"list_files","arguments":{}}')["action"] == "list_files"
+    raw = '好的，下一步：\n```json\n{"action":"finish_task","arguments":{"summary":"完成"}}\n```'
+    assert ctrl._parse_action(raw) == {"action": "finish_task", "arguments": {"summary": "完成"}}
+    try:
+        ctrl._parse_action("没有 JSON")
+        assert False, "非法输出应当抛 ValueError"
+    except ValueError:
+        pass
+
+
+def test_qwen_controller_next_action_calls_model(monkeypatch):
+    import app as app_module
+    monkeypatch.setattr(app_module, "agent_mode", lambda: "live")
+    captured = {}
+
+    async def fake_call_qwen(messages, max_tokens=900):
+        captured["messages"] = messages
+        return '```json\n{"action":"finish_task","arguments":{"summary":"done"}}\n```', {}
+
+    monkeypatch.setattr(app_module, "call_qwen", fake_call_qwen)
+    ctrl = app_module.QwenModelController(readme="实现 sum_array")
+    action = ctrl.next_action({"task": "数组求和", "files": ["src/sum.c"]}, [])
+    assert action == {"action": "finish_task", "arguments": {"summary": "done"}}
+    assert "数组求和" in captured["messages"][1]["content"]
+    assert "实现 sum_array" in captured["messages"][1]["content"]
+
+
+def test_harness_runtime_config_defaults_and_node():
+    import app as app_module
+    img, cmd = app_module._harness_runtime_config({"runtime": "python"})
+    assert img == app_module.PYTHON_RUNNER_IMAGE
+    assert "unittest" in cmd
+    img2, cmd2 = app_module._harness_runtime_config({"runtime": "node", "image": "node:22-slim", "test_command": ["node", "--test"]})
+    assert img2 == "node:22-slim"
+    assert cmd2 == ["node", "--test"]
+    img_c, _ = app_module._harness_runtime_config({"runtime": "c"})
+    img_cpp, _ = app_module._harness_runtime_config({"runtime": "cpp"})
+    assert img_c == app_module.GCC_RUNNER_IMAGE
+    assert img_cpp == app_module.GCC_RUNNER_IMAGE
+
+
+def test_qwen_controller_history_preserves_file_and_test_output():
+    import app as app_module
+    from harness import HarnessEvent
+
+    long_code = "def calculate_total(prices, discount_percent=0):\n" + ("    # line\n" * 60) + "    return '0.00'\n"
+    history = [
+        HarnessEvent(1, "run_started", {"task": "修复精度"}),
+        HarnessEvent(2, "model_request", {"step": 1}),
+        HarnessEvent(3, "model_action", {"step": 1, "action": "read_file", "arguments": {"path": "app/pricing.py"}}),
+        HarnessEvent(4, "tool_started", {"step": 1, "tool": "read_file"}),
+        HarnessEvent(5, "tool_finished", {"step": 1, "tool": "read_file", "result": {"path": "app/pricing.py", "content": long_code}}),
+        HarnessEvent(6, "model_error", {"step": 2, "error": "模型未返回 JSON 动作"}),
+        HarnessEvent(7, "tool_finished", {"step": 3, "tool": "run_tests", "result": {"exit_code": 1, "timed_out": False, "sandbox": True, "stdout": "", "stderr": "AssertionError: '0.04' != '0.05'"}}),
+    ]
+    rendered = app_module.QwenModelController._recent_history(history)
+    assert "return '0.00'" in rendered
+    assert "AssertionError: '0.04' != '0.05'" in rendered
+    assert "动作格式错误" in rendered
+
+
+def test_harness_live_mode_rejects_without_api_key_and_events_endpoint():
+    sid = client.post("/api/sessions").json()["id"]
+    resp = client.post("/api/harness/runs", json={"session_id": sid, "mode": "live"})
+    assert resp.status_code == 400
+    assert "LLM_API_KEY" in resp.json()["detail"]
+
+    run_resp = client.post(
+        "/api/harness/runs",
+        json={"session_id": sid, "actions": [{"action": "list_files"}, {"action": "finish_task", "arguments": {"summary": "ok"}}]},
+    )
+    assert run_resp.status_code == 200
+    run_id = run_resp.json()["run_id"]
+    events_resp = client.get(f"/api/harness/runs/{run_id}/events")
+    assert events_resp.status_code == 200
+    assert events_resp.json()["run_id"] == run_id
