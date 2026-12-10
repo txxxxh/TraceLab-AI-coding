@@ -749,7 +749,7 @@ def finalize_submission(sid, automatic=False, reason=None):
         return
     events = timeline(sid)
     result = json.loads(r["last_result"]) if r["last_result"] else None
-    score = score_session(events, result, r["notes"])
+    score = score_session(events, result, r["notes"], task_for(r["task_id"], r["task_version"])["role"])
     submission = {"at": now(), "score": score, "automatic": automatic, "reason": reason}
     signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
@@ -1698,29 +1698,40 @@ def run_tests(sid: str, request: Request):
     return result
 
 
-def score_session(events, result, notes):
+def score_session(events, result, notes, role=None):
     runs = [e for e in events if e["type"] == "tests_ran"]
     edits = [e for e in events if e["type"] == "code_edited"]
     prompts = [e for e in events if e["type"] == "agent_prompt" and e["detail"].get("mode") == "live"]
     replies = [e for e in events if e["type"] == "agent_reply" and e["detail"].get("mode") == "live"]
     ai_eligible = agent_mode() == "live" or bool(prompts or replies)
     has_real_test = bool(result and result.get("total"))
-    result_score = round(40 * result["passed"] / result["total"], 1) if has_real_test else None
+    product_role = role == "AI 产品经理"
+    result_max, process_each, agent_use, agent_verify, quality_max = (
+        (30, 5, 2, 3, 50) if product_role else (40, 10, 8, 12, 10))
+    process_max = 3 * process_each
+    agent_max = agent_use + agent_verify
+    result_score = round(result_max * result["passed"] / result["total"], 1) if has_real_test else None
     # Observable evidence heuristics; not an assessment of cognitive ability.
     details = {
-        "problem_analysis": 10 if len(notes.strip()) >= 30 else 0,
-        "reproduction": 10 if runs and edits and runs[0]["id"] < edits[0]["id"] and runs[0]["detail"]["total"] else 0,
-        "iterative_validation": 10 if (edits and any(e["id"] > edits[0]["id"] and e["detail"]["total"] for e in runs)) else 0,
-        "ai_use": 8 if prompts and replies else 0,
-        "ai_verification": 12 if replies and any(e["id"] > replies[-1]["id"] and e["detail"]["total"] for e in runs) else 0,
+        "problem_analysis": process_each if len(notes.strip()) >= 30 else 0,
+        "reproduction": process_each if runs and edits and runs[0]["id"] < edits[0]["id"] and runs[0]["detail"]["total"] else 0,
+        "iterative_validation": process_each if (edits and any(e["id"] > edits[0]["id"] and e["detail"]["total"] for e in runs)) else 0,
+        "ai_use": agent_use if prompts and replies else 0,
+        "ai_verification": agent_verify if replies and any(e["id"] > replies[-1]["id"] and e["detail"]["total"] for e in runs) else 0,
     }
     process_score = details["problem_analysis"] + details["reproduction"] + details["iterative_validation"]
     agent_score = details["ai_use"] + details["ai_verification"] if ai_eligible else None
-    evaluated_max = 30 + (40 if result_score is not None else 0) + (20 if agent_score is not None else 0)
+    evaluated_max = process_max + (result_max if result_score is not None else 0) + (agent_max if agent_score is not None else 0)
     return {"result": result_score, "process": process_score, "agent": agent_score,
             "quality": None, "auto_subtotal": round((result_score or 0) + process_score + (agent_score or 0), 1),
-            "max_auto": evaluated_max, "framework_auto_max": 90, "details": details,
-            "remark": "结果分需 Docker 真正执行测试；模拟 Agent 不能计为真实 AI 协作分；过程与协作的规则分仅供证据初评。工程质量 10 分待人工复核，不应用于正式招聘决定。"}
+            "max_auto": evaluated_max, "framework_auto_max": result_max + process_max + agent_max,
+            "category_max": {"result": result_max, "process": process_max,
+                             "agent": agent_max, "quality": quality_max},
+            "quality_label": "产品判断与方案质量" if product_role else "工程质量",
+            "details": details,
+            "remark": ("代码与过程自动分最多 50 分；原型、风险取舍、证据质量和产品决策共 50 分须由考官阅读工作区文件和分析笔记后人工评审。自动分不得替代正式招聘判断。"
+                       if product_role else
+                       "结果分需 Docker 真正执行测试；模拟 Agent 不能计为真实 AI 协作分；过程与协作的规则分仅供证据初评。工程质量 10 分待人工复核，不应用于正式招聘决定。")}
 
 
 @app.post("/api/sessions/{sid}/submit")
