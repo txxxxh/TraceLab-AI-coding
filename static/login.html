@@ -18,7 +18,7 @@
           <label>姓名</label><input id="displayName" maxlength="60" autocomplete="name" placeholder="请输入姓名" />
           <label>注册身份</label><div class="role-choices"><label><input type="radio" name="role" value="candidate" checked /><span><b>考生</b><small>进入考试并提交答卷</small></span></label><label><input type="radio" name="role" value="examiner" /><span><b>考官</b><small>创建考试并查看记录</small></span></label></div>
         </div>
-        <label>用户名</label><input id="username" maxlength="32" autocomplete="username" placeholder="3–32 位字母、数字或下划线" required />
+        <label>用户名</label><input id="username" maxlength="32" autocomplete="username" placeholder="3–32 位英文字母、数字、_ 或 -" required />
         <label>密码</label><input id="password" type="password" maxlength="128" autocomplete="current-password" placeholder="至少 6 位" required />
         <p class="auth-error hidden" id="authError"></p>
         <button class="submit-auth" id="submitAuth">登录</button>
@@ -26,6 +26,6 @@
       <p class="switch-hint" id="switchHint">还没有账号？<button data-switch="register">立即注册</button></p>
     </section>
   </main>
-  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/auth.js?v=20261104-1"></script>
+  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/auth.js?v=20261207-1"></script>
 </body>
 </html>

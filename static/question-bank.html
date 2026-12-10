@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#10131b" />
+  <title>TraceLab · 题库管理</title>
+  <link rel="stylesheet" href="/static/style.css?v=20261104-2" />
+  <link rel="stylesheet" href="/static/examiner-base.css?v=20261104-2" />
+  <link rel="stylesheet" href="/static/examiner.css?v=20261119-1" />
+  <link rel="stylesheet" href="/static/question-bank.css?v=20261122-1" />
+</head>
+<body class="examiner-body question-bank-body">
+  <header class="examiner-topbar">
+    <a class="brand examiner-brand bank-brand" href="/examiner"><div class="brandmark">T<span>.</span></div><div><strong>TraceLab</strong><small>QUESTION BANK</small></div></a>
+    <div class="bank-top-actions">
+      <a class="candidate-link" href="/examiner">考官控制台</a>
+      <button class="candidate-link" id="downloadTask" disabled>下载 JSON</button>
+      <button class="candidate-link danger-link" id="archiveTask" disabled>归档</button>
+      <button class="create-exam-btn" id="newTask">＋ 新题目</button>
+      <button class="create-exam-btn" id="saveTask" disabled>保存新版本</button>
+    </div>
+  </header>
+  <main class="bank-layout">
+    <aside class="bank-list-panel">
+      <div class="bank-list-heading"><div><span>QUESTION BANK</span><h1>题库</h1></div><strong id="taskCount">0</strong></div>
+      <label class="bank-search-label" for="taskSearch">搜索题目</label>
+      <input id="taskSearch" type="search" autocomplete="off" placeholder="名称、岗位或 ID" />
+      <div id="taskList" class="bank-task-list" aria-live="polite"><p class="bank-empty">正在加载题库…</p></div>
+    </aside>
+    <section class="bank-editor-panel">
+      <div class="bank-editor-heading">
+        <div><span id="editorState" class="bank-state">未选择题目</span><h2 id="editorTitle">选择题目或新建题目</h2></div>
+        <span id="versionBadge" class="version-badge"></span>
+      </div>
+      <p id="bankMessage" class="bank-message" role="status"></p>
+      <label class="json-editor-label" for="taskDefinition">题目定义</label>
+      <textarea id="taskDefinition" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="题目定义 JSON" disabled></textarea>
+      <div class="bank-editor-footer"><span>JSON · 隐藏测试仅考官可见</span><span id="saveState">未修改</span></div>
+    </section>
+  </main>
+  <script src="/static/question-bank.js?v=20261122-1"></script>
+</body>
+</html>

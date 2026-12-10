@@ -9,7 +9,7 @@ os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "test.db")
 os.environ["LLM_API_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app, db, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE  # noqa: E402
+from app import app, db, isolated_tests, structural_check, score_session, DockerTestQueue, PYTHON_RUNNER_IMAGE, GCC_RUNNER_IMAGE  # noqa: E402
 
 client = TestClient(app)
 examiner_client = TestClient(app)
@@ -60,6 +60,55 @@ def test_lifecycle_and_events():
     assert submitted["submission"]["score"]["quality"] is None
     assert len(submitted["events"]) >= 6
     assert client.put(f"/api/sessions/{sid}/notes", json={"text": "x"}).status_code == 409
+
+
+def test_candidate_workspace_can_create_nested_files_and_folders():
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    folder = client.post(f"/api/sessions/{sid}/folders", json={"path": "app/utils"})
+    assert folder.status_code == 200
+    assert folder.json()["directories"] == ["app/utils"]
+
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/utils/money.py", "content": "def cents(value):\n    return round(value * 100)\n",
+        "revision": folder.json()["revision"],
+    })
+    assert created.status_code == 200
+    assert created.json()["directories"] == ["app/utils"]
+    latest = client.get(f"/api/sessions/{sid}").json()
+    assert latest["files"]["app/utils/money.py"].startswith("def cents")
+    assert "app/utils" in latest["directories"]
+
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/../README.md", "content": "bad",
+    }).status_code == 422
+    assert client.put(f"/api/sessions/{sid}/file", json={
+        "path": "README.md", "content": "overwrite",
+    }).status_code == 403
+    assert client.post(f"/api/sessions/{sid}/folders", json={"path": "tests/escape"}).status_code == 422
+
+
+def test_isolated_runner_receives_candidate_created_modules(monkeypatch):
+    from types import SimpleNamespace
+    import app as server
+
+    task = server.get_task("backend-decimal-fix")
+    files = dict(task["starter"])
+    files["app/pricing.py"] = "def calculate_total(prices, discount_percent=0):\n    return '0.00'\n"
+    files["app/helpers/money.py"] = "def cents(value):\n    return round(value * 100)\n"
+    seen = {}
+
+    def fake_run(command, **kwargs):
+        mount = command[command.index("--mount") + 1]
+        workspace = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+        seen["helper"] = (workspace / "app/helpers/money.py").read_text(encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.001s\n", stderr="")
+
+    monkeypatch.setattr(server.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    result = isolated_tests(task, files)
+    assert result["status"] == "passed"
+    assert seen["helper"].startswith("def cents")
 
 
 def test_examiner_lists_named_sessions_and_reads_live_state():
@@ -176,28 +225,65 @@ def test_syntax_check_never_executes_code():
 
 def test_score_logic():
     events = [
-        {"id": 1, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 3, "total": 10}},
         {"id": 2, "type": "code_edited", "detail": {}},
         {"id": 3, "type": "agent_prompt", "detail": {"mode": "live"}},
         {"id": 4, "type": "agent_reply", "detail": {"mode": "live"}},
-        {"id": 5, "type": "tests_ran", "detail": {"total": 10}},
+        {"id": 5, "type": "tests_ran", "detail": {"passed": 8, "total": 10}},
     ]
-    score = score_session(events, {"passed": 8, "total": 10}, "this note is long enough and explains the root cause")
-    assert score["result"] == 32
-    assert score["process"] == 30
-    assert score["agent"] == 20
-    assert score["auto_subtotal"] == 82
-    assert score["max_auto"] == 90
+    result = {"passed": 8, "total": 10, "visible_passed": 4, "visible_total": 4,
+              "hidden_passed": 4, "hidden_total": 6}
+    score = score_session(events, result, "this note explains the root cause", {"checklist": ["a", "b"]})
+    assert score["result"] == 40            # 公开 20 + 隐藏 20
+    assert score["result_visible"] == 20
+    assert score["result_hidden"] == 20
+    assert score["process"] == 20           # 分析/复现/验证/收敛 各 5
+    assert score["agent"] == 15             # 调用/验证/收敛 各 5
+    assert score["quality"] is None
+    assert score["auto_subtotal"] == 75
+    assert score["max_auto"] == 85
+    assert score["framework_auto_max"] == 85
+    assert score["checklist"] == ["a", "b"]
+
+
+def test_score_result_marks_stale_final_code_as_untested():
+    # 最后一次编辑发生在最后一次测试之后：最终代码未被测试，正确性应判"待测"而非误判。
+    events = [
+        {"id": 1, "type": "tests_ran", "detail": {"passed": 10, "total": 10}},
+        {"id": 2, "type": "code_edited", "detail": {}},
+    ]
+    result = {"passed": 10, "total": 10, "visible_passed": 4, "visible_total": 4,
+              "hidden_passed": 6, "hidden_total": 6}
+    score = score_session(events, result, "", {"checklist": []})
+    assert score["result"] is None
+    assert "未运行测试" in score["result_note"]
 
 
 def test_simulated_agent_does_not_award_ai_score():
     score = score_session(
         [{"id":1,"type":"agent_prompt","detail":{"mode":"demo"}},
          {"id":2,"type":"agent_reply","detail":{"mode":"demo"}}],
-        {"status":"structural", "passed":None, "total":None}, "")
+        {"status":"structural", "passed":None, "total":None}, "", {"checklist": []})
     assert score["agent"] is None
     assert score["result"] is None
-    assert score["max_auto"] == 30
+    assert score["max_auto"] == 20
+
+
+def test_manual_grade_flow_and_integrity():
+    created = client.post("/api/sessions").json()
+    sid = created["id"]
+    client.post(f"/api/sessions/{sid}/submit")
+    before = examiner_client.get(f"/api/sessions/{sid}").json()
+    assert before["submission"]["score"]["quality"] is None
+    graded = examiner_client.post(f"/api/sessions/{sid}/grade", json={"quality": 12, "comment": "边界处理完整"})
+    assert graded.status_code == 200
+    score = graded.json()["submission"]["score"]
+    assert score["quality"] == 12
+    assert score["quality_comment"] == "边界处理完整"
+    assert score["total"] == round(score["auto_subtotal"] + 12, 1)
+    assert graded.json()["manual_grade_integrity"] is True
+    # 越界评分应被拒绝
+    assert examiner_client.post(f"/api/sessions/{sid}/grade", json={"quality": 16, "comment": ""}).status_code == 422
 
 
 def test_qwen_live_api_mocked_and_key_is_not_exposed(monkeypatch):
@@ -267,13 +353,58 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch):
 
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests():
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) == 17
+    assert len(tasks) >= 19
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
         assert t.get("title")
         assert t.get("type") in ("bug-fix", "feature", "algorithm")
+
+
+def test_examiner_can_version_and_archive_question_bank_tasks():
+    assert examiner_client.get("/question-bank").status_code == 200
+    assert client.get("/question-bank").status_code == 403
+    assert client.get("/api/admin/tasks").status_code == 403
+
+    source = next(task for task in examiner_client.get("/api/admin/tasks").json()
+                  if task["id"] == "backend-decimal-fix")
+    definition = {key: value for key, value in source.items() if key != "active"}
+    definition["id"] = "test-versioned-task"
+    definition["title"] = "Version one"
+    created = examiner_client.post("/api/admin/tasks", json=definition)
+    assert created.status_code == 200
+    assert created.json()["version"] == 1
+
+    first_exam = examiner_client.post("/api/exams", json={
+        "task_id": definition["id"], "task_version": 1, "max_attempts": 2,
+    }).json()
+    updated = {**definition, "title": "Version two"}
+    updated["hidden_tests"] = definition["hidden_tests"] + "\n# version two"
+    saved = examiner_client.put(f"/api/admin/tasks/{definition['id']}", json=updated)
+    assert saved.status_code == 200
+    assert saved.json()["version"] == 2
+    assert examiner_client.put(f"/api/admin/tasks/{definition['id']}", json=updated).status_code == 409
+
+    old_exam = examiner_client.get(f"/api/sessions/{first_exam['id']}").json()
+    assert old_exam["task"]["title"] == "Version one"
+    assert old_exam["task_version"] == 1
+    joined = client.post("/api/exams/join", json={"exam_code": first_exam["exam_code"]})
+    assert joined.status_code == 200
+    assert joined.json()["task"]["title"] == "Version one"
+    assert joined.json()["task_version"] == 1
+
+    current = next(task for task in client.get("/api/tasks").json()
+                   if task["id"] == definition["id"])
+    assert current["title"] == "Version two"
+    assert current["version"] == 2
+    assert "hidden_tests" not in current
+
+    archived = examiner_client.post(f"/api/admin/tasks/{definition['id']}/archive")
+    assert archived.status_code == 200
+    assert definition["id"] not in {task["id"] for task in client.get("/api/tasks").json()}
+    assert client.get(f"/api/sessions/{joined.json()['id']}").json()["task"]["title"] == "Version one"
+    assert examiner_client.post("/api/exams", json={"task_id": definition["id"]}).status_code == 404
 
 
 def test_tasks_filter_by_role():
@@ -306,6 +437,41 @@ def test_python_runner_preinstalls_numpy():
     assert PYTHON_RUNNER_IMAGE == "tracelab-python-runner:3.12-v1"
     assert "runner-requirements.txt" in content
     assert "numpy==" in dependencies
+
+
+def test_c_and_cpp_tasks_use_isolated_gcc_runner():
+    tasks = {task["id"]: task for task in client.get("/api/tasks").json()}
+    c_task = tasks["backend-c-sum"]
+    cpp_task = tasks["backend-cpp-unique"]
+    assert c_task["runtime"] == "c" and c_task["entry"]["file"].endswith(".c")
+    assert cpp_task["runtime"] == "cpp" and cpp_task["entry"]["file"].endswith(".cpp")
+    assert c_task["image"] == cpp_task["image"] == GCC_RUNNER_IMAGE
+    assert "hidden_tests" not in c_task and "hidden_tests" not in cpp_task
+    assert structural_check("long long sum_array(const int *v, size_t n) { return 0; }", "sum_array", "c")["status"] == "structural"
+    assert structural_check("std::vector<int> stable_unique(const std::vector<int>& v) { return v; }", "stable_unique", "cpp")["status"] == "structural"
+    assert "找不到" in structural_check("int main(void) { return 0; }", "sum_array", "c")["summary"]
+    dockerfile = Path(__file__).parents[1] / "runners" / "gcc" / "Dockerfile"
+    assert "gcc:14" in dockerfile.read_text(encoding="utf-8")
+
+
+def test_cpp_runner_uses_executable_tmpfs_and_parses_native_results(monkeypatch):
+    import app as app_module
+    from tasks import get_task
+
+    captured = {}
+
+    class Completed:
+        returncode = 0
+        stdout = "TRACELAB_RESULT 3 3\n"
+        stderr = ""
+
+    monkeypatch.setattr(app_module.shutil, "which", lambda command: "/usr/bin/docker")
+    monkeypatch.setattr(app_module.subprocess, "run", lambda command, **kwargs: captured.setdefault("command", command) and Completed())
+    task = get_task("backend-cpp-unique")
+    result = isolated_tests(task, task["starter"])
+    assert result["status"] == "passed" and result["passed"] == result["total"] == 6
+    assert "--tmpfs=/tmp:rw,nosuid,size=16m" in captured["command"]
+    assert "g++" in captured["command"][-1]
 
 
 def test_docker_queue_never_exceeds_four_concurrent_slots():
@@ -354,3 +520,37 @@ def test_docker_queue_rejects_duplicate_session():
             assert getattr(exc, "status_code", None) == 409
     finally:
         queue.release("same-session")
+
+
+def test_candidate_terminal_uses_visible_snapshot_and_stays_in_workspace(monkeypatch):
+    import app as server
+
+    session = client.post("/api/sessions").json()
+    sid = session["id"]
+    created = client.put(f"/api/sessions/{sid}/file", json={
+        "path": "app/helpers/example.py", "content": "print('candidate file')\n",
+    })
+    assert created.status_code == 200
+
+    seen = {}
+
+    def fake_container(work, task, command, cwd):
+        seen["command"] = command
+        seen["cwd"] = cwd
+        seen["helper"] = (work / "app/helpers/example.py").read_text(encoding="utf-8")
+        seen["hidden"] = (work / "tests/test_hidden.py").exists()
+        return {"cwd": cwd, "exit_code": 0, "status": "finished", "output": "example.py\n"}
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(server, "run_terminal_container", fake_container)
+
+    changed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd app"})
+    assert changed.status_code == 200 and changed.json()["cwd"] == "app"
+    listed = client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "app/helpers"})
+    assert listed.status_code == 200 and listed.json()["output"] == "example.py\n"
+    assert seen == {"command": "ls", "cwd": "app/helpers", "helper": "print('candidate file')\n", "hidden": False}
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "cd ../../", "cwd": "app"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls", "cwd": "../"}).status_code == 422
+    assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "pwd\nls"}).status_code == 422
+    assert examiner_client.post(f"/api/sessions/{sid}/terminal", json={"command": "ls"}).status_code == 403
+    assert any(item["type"] == "terminal_command" for item in client.get(f"/api/sessions/{sid}").json()["events"])
