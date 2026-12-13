@@ -42,6 +42,13 @@ function renderDetail(){
   $('metricTests').textContent=selected.last_result?.total?`${selected.last_result.passed}/${selected.last_result.total}`:'未运行';
   $('liveCode').textContent=selected.files[selected.task.editable[0]]||'';$('codeFileLabel').textContent=`${selected.task.editable[0]} · 只读实时镜像`;$('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
   const test=selected.last_result;$('liveTest').innerHTML=test?`<div class="test-result-title">${escapeHTML(test.summary)}</div>${escapeHTML(test.output||'没有详细输出')}`:'尚未运行测试';
+  $('trainingCard').classList.toggle('hidden',!selected.task.training);
+  const training=selected.training_summary;
+  const trainState={queued:'排队中',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已取消',timeout:'超时'};
+  const verified=training?.evaluation?Object.entries(training.evaluation).map(([k,v])=>`${escapeHTML(k)}: ${escapeHTML(v)}`).join(' · '):'尚无隐藏评估指标';
+  const target=training?.target_passed===null||training?.target_passed===undefined?'':training.target_passed?' · 达到目标':' · 未达到目标';
+  const files=(training?.artifacts||[]).map(name=>`<a href="/api/sessions/${encodeURIComponent(selected.id)}/training/${encodeURIComponent(training.id)}/artifacts/${encodeURIComponent(name)}">下载 ${escapeHTML(name)}</a>`).join(' · ');
+  $('liveTraining').innerHTML=training?`${escapeHTML(trainState[training.state]||training.state)} · ${escapeHTML(training.backend.toUpperCase())}<br>${verified}${target}<br>${files}`:'尚未运行训练';
   $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);$('examinerReport').innerHTML=renderReport(selected);
   $('codeSync').textContent=`已同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
 }

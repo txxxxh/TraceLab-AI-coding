@@ -8,6 +8,7 @@
 .code-surface{flex:1 1 auto;min-height:80px;overflow:hidden}.code-surface textarea{height:100%;overflow:auto}
 .editor-toolbar{position:relative;z-index:2;background:#1e1e1e}
 .test-console{max-height:min(230px,28vh);overflow:hidden}.test-console pre{overflow:auto}
+.training-panel{flex-shrink:0;background:#1b1d20;border-top:1px solid #3a3a3a;padding:9px 12px;max-height:180px;overflow:auto;color:#ccc;font-size:11px}.training-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.training-head strong{margin-right:6px}.training-head span{margin-left:auto;color:#aaa}.training-head button,.training-head select{background:#2d2d2d;color:#ddd;border:1px solid #4a4a4a;border-radius:3px;padding:5px 8px;font-size:11px}.training-head button:disabled{opacity:.5}.training-metrics,.training-artifacts{display:flex;gap:10px;flex-wrap:wrap;margin-top:7px}.training-artifacts a{color:#75beff}.training-panel pre{max-height:65px;overflow:auto;white-space:pre-wrap;margin:7px 0 0;font:11px/1.5 ui-monospace,monospace;color:#ccc}.training-panel.compact{max-height:50px}.training-panel.compact .training-metrics,.training-panel.compact .training-artifacts,.training-panel.compact pre{display:none}
 .notes-panel{height:112px;overflow:hidden}.notes-panel textarea{height:68px;min-height:68px;resize:none;overflow:auto}
 .agent-pane{display:flex}.agent-head,.prompt-suggestions,.agent-input,.agent-connection{flex:0 0 auto}
 .agent-chat{flex:1 1 auto;height:auto;max-height:none;min-height:0;overflow-y:auto;overscroll-behavior:contain}
