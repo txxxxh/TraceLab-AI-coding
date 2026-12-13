@@ -707,7 +707,7 @@ def init_session_repo(sid, files):
             git_run(sid, "commit", "-q", "-m", "考试开始：保存初始代码")
 
 
-def commit_session_file(sid, path, content):
+def commit_session_file(sid, path, content, message=None):
     root = repo_path(sid).resolve()
     with GIT_LOCK:
         if not (root / ".git").exists():
@@ -719,7 +719,7 @@ def commit_session_file(sid, path, content):
         target.write_text(content, encoding="utf-8")
         git_run(sid, "add", "--", path)
         if git_run(sid, "status", "--porcelain", "--", path).strip():
-            git_run(sid, "commit", "-q", "-m", f"自动保存：{path}")
+            git_run(sid, "commit", "-q", "-m", message or f"自动保存：{path}")
 
 
 def row_or_404(sid):
@@ -850,6 +850,10 @@ class SaveFile(BaseModel):
     path: str
     content: str = Field(max_length=100_000)
     revision: int | None = Field(default=None, ge=0)
+
+
+class RestoreVersion(BaseModel):
+    path: str
 
 
 class CreateFolder(BaseModel):
@@ -1374,6 +1378,41 @@ def code_version(sid: str, commit_id: str, path: str, request: Request):
     if not result:
         raise HTTPException(404, "代码版本不存在")
     return {"commit": commit_id, "path": path, "content": result}
+
+
+@app.post("/api/sessions/{sid}/versions/{commit_id}/restore")
+def restore_version(sid: str, commit_id: str, data: RestoreVersion, request: Request):
+    """把单个可编辑文件回退到指定提交的版本，并生成一条新的回退提交。"""
+    r, _ = authorize_session(request, sid)
+    r = require_active(r)
+    task = task_for(r["task_id"], r["task_version"])
+    files = json.loads(r["files"])
+    if (not is_editable_file_path(task, data.path) or data.path not in files
+            or not re.fullmatch(r"[0-9a-f]{7,40}", commit_id)):
+        raise HTTPException(400, "无效的代码版本或文件")
+    root = repo_path(sid)
+    if not (root / ".git").exists():
+        raise HTTPException(404, "该考试没有代码版本记录")
+    restored = git_run(sid, "show", f"{commit_id}:{data.path}", check=False)
+    if not restored:
+        raise HTTPException(404, "该版本不包含此文件")
+    old = files[data.path]
+    if restored == old:
+        return {"ok": True, "revision": r["revision"], "files": files, "unchanged": True}
+    diff = list(difflib.unified_diff(old.splitlines(), restored.splitlines(), lineterm=""))
+    added = sum(1 for x in diff if x.startswith("+") and not x.startswith("+++"))
+    removed = sum(1 for x in diff if x.startswith("-") and not x.startswith("---"))
+    files[data.path] = restored
+    with db() as conn:
+        conn.execute("UPDATE sessions SET files=?,revision=revision+1 WHERE id=?",
+                     (json.dumps(files, ensure_ascii=False), sid))
+        event(conn, sid, "code_edited", {"path": data.path, "added": added, "removed": removed,
+                                          "created": False, "restored": True, "from_commit": commit_id[:7],
+                                          "diff": "\n".join(diff)[:6000]})
+    commit_session_file(sid, data.path, restored, message=f"回退到版本 {commit_id[:7]}：{data.path}")
+    current = row_or_404(sid)
+    return {"ok": True, "revision": current["revision"],
+            "files": json.loads(current["files"]), "unchanged": False}
 
 
 def workspace_root(task):

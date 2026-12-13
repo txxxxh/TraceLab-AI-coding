@@ -19,6 +19,7 @@ let terminalCwd = '';
 let terminalHistory = [];
 let terminalHistoryIndex = 0;
 let terminalBusy = false;
+let selectedVersionCommit = null;
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
@@ -397,6 +398,7 @@ function setup(){
   $('viewDiffBtn').addEventListener('click',async()=>{await flushAll();await refresh();$('terminalPanel').classList.add('hidden');$('testConsole').classList.remove('hidden');$('testSummary').textContent='当前代码 Diff';$('testOutput').textContent=session.diff||'尚未修改代码';});
   $('viewVersionsBtn').addEventListener('click',async()=>{await flushAll();await showVersions();});
   $('closeVersions').addEventListener('click',()=>$('versionsOverlay').classList.add('hidden'));
+  $('restoreVersionBtn').addEventListener('click',restoreVersion);
   $('toggleTerminalBtn').addEventListener('click',()=>{
     const opening=$('terminalPanel').classList.contains('hidden');
     $('terminalPanel').classList.toggle('hidden',!opening);
@@ -484,7 +486,22 @@ async function showHistory(){
   try{const rows=await api('/my/exams');$('historyList').innerHTML=rows.length?rows.map(r=>`<div class="history-row"><div><strong>${escapeHTML(r.task_title)}</strong><span>${escapeHTML(r.task_role)} · 考试码 ${escapeHTML(r.exam_code||'—')}</span></div><div><b class="history-status ${r.status}">${r.status==='submitted'?'已提交':r.status==='active'?'进行中':'待开始'}</b><time>${new Date(r.started_at||r.created_at).toLocaleString('zh-CN')}</time></div></div>`).join(''):'<p class="history-empty">尚未参加过考试</p>';}catch(e){$('historyList').innerHTML=`<p class="history-empty">${escapeHTML(e.message)}</p>`;}
 }
 async function showVersions(){
-  if(!session)return;$('versionsOverlay').classList.remove('hidden');$('versionList').innerHTML='<div class="version-empty">正在加载…</div>';$('versionCode').textContent='选择一个版本查看代码';
-  try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(currentFile)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
+  if(!session)return;selectedVersionCommit=null;$('versionsOverlay').classList.remove('hidden');$('versionList').innerHTML='<div class="version-empty">正在加载…</div>';$('versionCode').textContent='选择一个版本查看代码';
+  try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));selectedVersionCommit=button.dataset.commit;$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(currentFile)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
+}
+function restoreVersion(){
+  if(!session||session.status!=='active')return;
+  if(!selectedVersionCommit){notify('请先在左侧选择一个版本');return;}
+  confirmDialog('确认回退该文件？','当前文件将恢复到所选版本，当前内容会被覆盖。',async()=>{
+    const btn=$('restoreVersionBtn');btn.disabled=true;btn.textContent='回退中…';
+    try{
+      await flushAll();
+      const result=await api(`/sessions/${session.id}/versions/${selectedVersionCommit}/restore`,{method:'POST',body:JSON.stringify({path:currentFile})});
+      await refresh();renderFile();saveLocalDraft();
+      notify(result.unchanged?'该版本与当前内容一致，无需回退':'已回退到所选版本');
+      await showVersions();
+    }catch(e){notify('回退失败：'+e.message);}
+    finally{btn.disabled=false;btn.textContent='恢复此版本';}
+  });
 }
 boot();

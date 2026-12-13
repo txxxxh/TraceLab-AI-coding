@@ -140,6 +140,27 @@ def test_session_git_history_keeps_previous_code_versions():
     assert examiner_client.get(f"/api/sessions/{sid}/versions").status_code == 200
 
 
+def test_session_code_rollback_restores_previous_version():
+    created = client.post("/api/sessions").json()
+    sid = created["id"]
+    path = created["task"]["editable"][0]
+    original = created["files"][path]
+    changed = original + "\n# history marker\n"
+    assert client.put(f"/api/sessions/{sid}/file", json={"path": path, "content": changed}).status_code == 200
+    versions = client.get(f"/api/sessions/{sid}/versions").json()
+    initial_commit = versions[-1]["commit"]
+    restored = client.post(f"/api/sessions/{sid}/versions/{initial_commit}/restore", json={"path": path})
+    assert restored.status_code == 200
+    assert restored.json()["unchanged"] is False
+    assert restored.json()["files"][path] == original
+    assert len(client.get(f"/api/sessions/{sid}/versions").json()) == 3
+    # 考官无权限替考生回退
+    assert examiner_client.post(f"/api/sessions/{sid}/versions/{initial_commit}/restore", json={"path": path}).status_code == 403
+    # 提交后不能回退
+    assert client.post(f"/api/sessions/{sid}/submit").json()["status"] == "submitted"
+    assert client.post(f"/api/sessions/{sid}/versions/{initial_commit}/restore", json={"path": path}).status_code == 409
+
+
 def test_examiner_creates_configured_exam_and_candidates_join():
     created = examiner_client.post("/api/exams", json={
         "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0, "max_attempts": 2,
