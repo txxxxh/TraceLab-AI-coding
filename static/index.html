@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
   <link rel="stylesheet" href="/static/accounts.css?v=20261104-1" />
-  <link rel="stylesheet" href="/static/candidate-workbench.css?v=20261207-2" />
+  <link rel="stylesheet" href="/static/candidate-workbench.css?v=20261214-2" />
 </head>
 <body>
   <section class="entry-screen" id="welcomeOverlay">
@@ -52,7 +52,17 @@
       <main class="editor-pane">
         <div class="editor-tabs"><div class="editor-tab active"><span id="fileTabIcon" class="file-icon python">Py</span><span id="fileTabTitle">—</span><i id="readOnlyFlag">可编辑</i></div><span id="saveState">已保存</span></div>
         <div class="editor-breadcrumb"><span>EXAM WORKSPACE</span><span class="breadcrumb-separator">›</span><span id="fileBreadcrumb">—</span></div>
-        <div class="code-surface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
+        <div id="aiDiffBanner" class="ai-diff-banner hidden">
+          <span class="ai-diff-title">✦ AI 变更对比</span>
+          <span id="aiDiffStats" class="ai-diff-stats"></span>
+          <div class="ai-diff-actions">
+            <button id="toggleDiffViewBtn" type="button">编辑代码</button>
+            <button id="undoAiDiffBtn" type="button" class="danger-btn">撤销 AI 修改</button>
+            <button id="acceptAiDiffBtn" type="button" class="accept-btn">保留修改</button>
+          </div>
+        </div>
+        <div class="code-surface" id="codeSurface"><div class="line-gutter" id="lineGutter">1</div><textarea id="codeEditor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="代码编辑器"></textarea></div>
+        <div class="diff-surface hidden" id="diffSurface" aria-label="AI 代码变更对比"></div>
         <div class="editor-toolbar"><button id="runTestsBtn" class="primary-btn">运行测试</button><button id="toggleTerminalBtn" type="button">终端</button><button id="viewDiffBtn">查看 Diff</button><button id="viewVersionsBtn">代码历史</button><span id="testMiniState">尚未执行测试</span></div>
         <div id="testConsole" class="test-console hidden"><div class="terminal-top"><span>测试输出</span><button id="closeConsole">关闭</button></div><div id="testSummary" class="terminal-summary">等待运行...</div><pre id="testOutput"></pre></div>
         <section id="terminalPanel" class="terminal-panel hidden" aria-label="隔离终端">
@@ -64,23 +74,10 @@
       </main>
       <aside class="agent-pane" id="agentPane">
         <div class="agent-head"><div><strong>AI 助手</strong><span id="agentModeTag">—</span></div><button id="checkLLM">检测连接</button></div>
-        <div class="agent-chat" id="agentChat"><div class="chat-start"><strong>AI 助手</strong><p>可用于解释代码、分析报错和讨论测试方法。</p></div></div>
-        <div class="prompt-suggestions"><button data-prompt="帮我分析当前代码可能存在的问题，但先不要直接给出完整答案。">分析代码</button><button data-prompt="我应该如何设计边界测试？">测试建议</button></div>
-        <div class="agent-input"><textarea id="agentPrompt" rows="2" placeholder="输入问题，Enter 发送"></textarea><button id="sendPrompt" aria-label="发送">发送</button></div>
+        <div class="agent-chat" id="agentChat"><div class="chat-start"><strong>AI 助手</strong><p>可直接读取项目文件、修改源码并运行测试。输入指令后将自动执行 Agent Loop 直到完成。</p></div></div>
+        <div class="prompt-suggestions"><button data-prompt="帮我定位并修复当前代码的 bug，并运行测试验证。">自动修复并验证</button><button data-prompt="帮我分析当前代码可能存在的问题，先不要修改文件。">仅分析代码</button></div>
+        <div class="agent-input"><textarea id="agentPrompt" rows="2" placeholder="输入编程指令或问题，Enter 发送（支持自动改文件与跑测试）"></textarea><button id="sendPrompt" aria-label="发送">发送</button></div>
         <div class="agent-connection"><span id="llmCheckResult">尚未检测连接</span></div>
-        <div class="harness-panel">
-          <div class="harness-head"><strong>Coding Harness</strong><span id="harnessStatus" class="harness-status">未运行</span></div>
-          <div class="harness-controls">
-            <select id="harnessMode" aria-label="Harness 模式">
-              <option value="live">真实模型 (Qwen)</option>
-              <option value="scripted">演示脚本 (Scripted)</option>
-            </select>
-            <button id="startHarness">运行</button>
-            <button id="abortHarness" disabled>中止</button>
-          </div>
-          <div id="harnessSummary" class="harness-summary">选择模式后点击运行，可观察多步工具调用、测试判分与中止控制。</div>
-          <pre id="harnessEvents">模型执行和工具结果会显示在这里。</pre>
-        </div>
       </aside>
     </div>
     <div class="statusbar workbench-statusbar"><span id="workspaceStatus">EXAM WORKSPACE</span><span id="editorFoot">UTF-8 · 自动保存</span><span id="modeIndicator">AI</span></div>
@@ -91,6 +88,6 @@
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><button id="closeVersions">关闭</button></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/app.js?v=20261210-1"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/app.js?v=20261214-3"></script>
 </body>
 </html>

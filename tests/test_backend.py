@@ -725,6 +725,9 @@ def test_qwen_controller_parse_action():
     assert ctrl._parse_action('{"action":"list_files","arguments":{}}')["action"] == "list_files"
     raw = '好的，下一步：\n```json\n{"action":"finish_task","arguments":{"summary":"完成"}}\n```'
     assert ctrl._parse_action(raw) == {"action": "finish_task", "arguments": {"summary": "完成"}}
+    # Handles extra braces, prose with braces, or trailing extra JSON
+    noisy = '思考：{note}\n{"action":"read_file","arguments":{"path":"app/url.py"}}}\n{"extra":1}'
+    assert ctrl._parse_action(noisy) == {"action": "read_file", "arguments": {"path": "app/url.py"}}
     try:
         ctrl._parse_action("没有 JSON")
         assert False, "非法输出应当抛 ValueError"
@@ -798,3 +801,68 @@ def test_harness_live_mode_rejects_without_api_key_and_events_endpoint():
     events_resp = client.get(f"/api/harness/runs/{run_id}/events")
     assert events_resp.status_code == 200
     assert events_resp.json()["run_id"] == run_id
+
+
+def test_agent_loop_directly_edits_session_files_and_protects_readonly(monkeypatch):
+    import json
+    import app as server
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-loop-key")
+    monkeypatch.setenv("LLM_MODEL", "qwen-flash")
+
+    sid = client.post("/api/sessions").json()["id"]
+    initial = client.get(f"/api/sessions/{sid}").json()
+    entry_file = initial["task"]["editable"][0]
+    readonly_file = next(p for p in initial["files"] if p not in initial["task"]["editable"])
+    original_readonly = initial["files"][readonly_file]
+
+    scripted_responses = iter([
+        json.dumps({"action": "read_file", "arguments": {"path": entry_file}}),
+        json.dumps({"action": "write_file", "arguments": {"path": readonly_file, "content": "# should fail"}}),
+        json.dumps({"action": "write_file", "arguments": {"path": entry_file, "content": "# edited by agent\ndef calculate_total(prices, discount_percent=0):\n    return '0.00'\n"}}),
+        json.dumps({"action": "finish_task", "arguments": {"summary": f"已直接修改 {entry_file}"}}),
+    ])
+
+    async def fake_call_qwen(messages, max_tokens=2400):
+        # Verify user instruction is included in prompt
+        assert "帮我直接修改入口文件" in messages[1]["content"]
+        return next(scripted_responses), {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+
+    with client.stream("POST", f"/api/sessions/{sid}/agent/loop", json={"prompt": "帮我直接修改入口文件"}) as resp:
+        assert resp.status_code == 200
+        raw = "".join(resp.iter_text())
+
+    events = parse_sse_events(raw)
+    assert events[0][0] == "start"
+    assert events[0][1]["mode"] == "live"
+    assert events[0][1]["run_id"]
+    file_updates = [payload for name, payload in events if name == "file_updated"]
+    assert len(file_updates) == 1
+    assert file_updates[0]["path"] == entry_file
+    assert "# edited by agent" in file_updates[0]["content"]
+    assert events[-1][0] == "done"
+    assert events[-1][1]["changed_files"] == [entry_file]
+    assert events[-1][1]["status"] == "completed"
+
+    updated = client.get(f"/api/sessions/{sid}").json()
+    assert "# edited by agent" in updated["files"][entry_file]
+    assert updated["files"][readonly_file] == original_readonly
+    assert updated["revision"] == initial["revision"] + 1
+    replies = [ev for ev in updated["events"] if ev["type"] == "agent_reply"]
+    assert len(replies) == 1
+    assert replies[0]["detail"]["changed_files"] == [entry_file]
+
+
+def test_agent_loop_demo_mode_falls_back_cleanly(monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    sid = client.post("/api/sessions").json()["id"]
+    with client.stream("POST", f"/api/sessions/{sid}/agent/loop", json={"prompt": "帮我分析精度问题"}) as resp:
+        assert resp.status_code == 200
+        raw = "".join(resp.iter_text())
+
+    events = parse_sse_events(raw)
+    assert events[0][0] == "start" and events[0][1]["mode"] == "demo"
+    assert events[-1][0] == "done" and events[-1][1]["mode"] == "demo"
+    assert events[-1][1]["answer"]

@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 
 class RunStatus(str, Enum):
@@ -35,6 +35,7 @@ TERMINAL_STATES = {
 ALLOWED_ACTIONS = {
     "list_files",
     "read_file",
+    "edit_file",
     "write_file",
     "run_command",
     "run_tests",
@@ -76,11 +77,20 @@ class ModelController(Protocol):
 
 
 class WorkspaceTools:
-    def __init__(self, root: str | Path, stop_event: threading.Event | None = None, image: str | None = None):
+    def __init__(
+        self,
+        root: str | Path,
+        stop_event: threading.Event | None = None,
+        image: str | None = None,
+        write_validator: Callable[[str], str] | None = None,
+        on_file_written: Callable[[str, str, str], None] | None = None,
+    ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.stop_event = stop_event or threading.Event()
         self.image = image or os.environ.get("PYTHON_RUNNER_IMAGE") or "python:3.12-slim"
+        self.write_validator = write_validator
+        self.on_file_written = on_file_written
 
     def _path(self, value: Any) -> Path:
         if not isinstance(value, str) or not value.strip():
@@ -120,12 +130,47 @@ class WorkspaceTools:
     def write_file(self, path: str, content: str) -> dict[str, Any]:
         if not isinstance(content, str):
             raise ValueError("content must be a string")
+        if self.write_validator is not None:
+            path = self.write_validator(path)
         target = self._path(path)
-        old = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+        existed = target.exists()
+        old = target.read_text(encoding="utf-8", errors="replace") if existed else ""
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        diff = "\n".join(difflib.unified_diff(old.splitlines(), content.splitlines(), fromfile=path, tofile=path))
-        return {"path": path, "changed": old != content, "diff": diff[:12000]}
+        diff_lines = list(difflib.unified_diff(old.splitlines(), content.splitlines(), fromfile=path, tofile=path, lineterm=""))
+        diff = "\n".join(diff_lines)
+        added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+        removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+        changed = (not existed) or (old != content)
+        if changed and self.on_file_written is not None:
+            self.on_file_written(path, content, diff)
+        return {
+            "path": path,
+            "changed": changed,
+            "created": not existed,
+            "added": added,
+            "removed": removed,
+            "diff": diff[:12000],
+        }
+
+    def edit_file(self, path: str, old_text: str, new_text: str) -> dict[str, Any]:
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError("old_text must be a non-empty string")
+        if not isinstance(new_text, str):
+            raise ValueError("new_text must be a string")
+        if self.write_validator is not None:
+            path = self.write_validator(path)
+        target = self._path(path)
+        if not target.is_file():
+            raise FileNotFoundError(path)
+        current = target.read_text(encoding="utf-8", errors="replace")
+        count = current.count(old_text)
+        if count == 0:
+            raise ValueError(f"在 {path} 中未找到要替换的 old_text，请先 read_file 确认精确内容")
+        if count > 1:
+            raise ValueError(f"old_text 在 {path} 中出现了 {count} 次，请补充更多上下文使其唯一")
+        updated = current.replace(old_text, new_text, 1)
+        return self.write_file(path, updated)
 
     def run_command(self, command: list[str], timeout: int = 30, max_output: int = 12000) -> dict[str, Any]:
         if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
@@ -233,6 +278,9 @@ class HarnessRunner:
         test_command: list[str] | None = None,
         max_errors: int = 3,
         image: str | None = None,
+        write_validator: Callable[[str], str] | None = None,
+        on_file_written: Callable[[str, str, str], None] | None = None,
+        on_event: Callable[[HarnessEvent], None] | None = None,
     ):
         self.run_id = str(uuid.uuid4())
         self.workspace = Path(workspace)
@@ -254,11 +302,21 @@ class HarnessRunner:
         self.events: list[HarnessEvent] = []
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
-        self.tools = WorkspaceTools(self.workspace, self._stop_event, image=image)
+        self._on_event = on_event
+        self.tools = WorkspaceTools(
+            self.workspace,
+            self._stop_event,
+            image=image,
+            write_validator=write_validator,
+            on_file_written=on_file_written,
+        )
 
     def emit(self, kind: str, detail: dict[str, Any]) -> None:
         with self._lock:
-            self.events.append(HarnessEvent(len(self.events) + 1, kind, detail))
+            ev = HarnessEvent(len(self.events) + 1, kind, detail)
+            self.events.append(ev)
+        if self._on_event is not None:
+            self._on_event(ev)
 
     def abort(self) -> bool:
         with self._lock:
@@ -302,6 +360,15 @@ class HarnessRunner:
             return self.tools.list_files(args.get("limit", 100))
         if action.name == "read_file":
             return self.tools.read_file(args.get("path", ""), args.get("max_chars", 12000))
+        if action.name == "edit_file":
+            res = self.tools.edit_file(
+                args.get("path", ""),
+                args.get("old_text", ""),
+                args.get("new_text", ""),
+            )
+            if res.get("changed") and res["path"] not in self.changed_files:
+                self.changed_files.append(res["path"])
+            return res
         if action.name == "write_file":
             res = self.tools.write_file(args.get("path", ""), args.get("content", ""))
             if res.get("changed") and res["path"] not in self.changed_files:
@@ -376,4 +443,6 @@ class HarnessRunner:
             self.status = RunStatus.FAILED
             self.error = str(exc)
             self.emit("run_failed", {"error": self.error})
+        finally:
+            self.finished_at = time.time()
         return {"status": self.status.value, "error": self.error, "steps": self.current_step}

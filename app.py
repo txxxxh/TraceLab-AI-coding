@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import hmac
 import difflib
+import inspect
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -1535,8 +1537,8 @@ def sse_event(event_name, payload):
     return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def call_qwen(messages, max_tokens=900):
-    """Server-side Alibaba Cloud Bailian Chat Completions request.
+async def call_qwen(messages, max_tokens=900, json_mode=False):
+    """Server-side OpenAI-compatible Chat Completions request (Qwen / DeepSeek).
 
     Deliberately no fallback to demo on API errors: failures are visible rather
     than being misrepresented as successful calls to a real model.
@@ -1547,20 +1549,25 @@ async def call_qwen(messages, max_tokens=900):
     headers = {"Authorization": f"Bearer {config['api_key']}"}
     payload = {
         "model": config["model"],
-        "temperature": 0.3,
+        "temperature": 0.2 if json_mode else 0.3,
         "max_tokens": max_tokens,
         "stream": False,
         "messages": messages,
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     try:
-        async with httpx.AsyncClient(timeout=35.0, trust_env=True) as client:
+        async with httpx.AsyncClient(timeout=45.0, trust_env=True) as client:
             response = await client.post(config["base_url"] + "/chat/completions", headers=headers, json=payload)
+            if json_mode and response.status_code == 400:
+                payload.pop("response_format", None)
+                response = await client.post(config["base_url"] + "/chat/completions", headers=headers, json=payload)
             response.raise_for_status()
             body = response.json()
             answer = body["choices"][0]["message"]["content"]
             if not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Empty model response")
-            return answer[:10000], extract_token_usage(body.get("usage"))
+            return answer[:24000], extract_token_usage(body.get("usage"))
     except httpx.HTTPStatusError as exc:
         raise HTTPException(502, qwen_http_error_detail(exc.response.status_code)) from exc
     except httpx.TimeoutException as exc:
@@ -2224,43 +2231,63 @@ def start_deadline_sweeper():
             DEADLINE_SWEEPER_STARTED = True
 
 class QwenModelController:
-    """用真实模型（百炼 Qwen）驱动 harness：每步根据题目、工作区与历史返回一个结构化动作。"""
+    """用真实模型（百炼 Qwen）驱动 harness：每步根据用户指令、题目、工作区与历史返回一个结构化动作。"""
     ACTION_SCHEMA = (
-        "可用动作（每步只输出一个 JSON 对象，不要输出 JSON 以外的文字）：\n"
+        "可用动作（每步只输出一个合法 JSON 对象，不要输出 JSON 以外的文字）：\n"
         '{"action":"list_files","arguments":{}}\n'
         '{"action":"read_file","arguments":{"path":"相对路径"}}\n'
+        '{"action":"edit_file","arguments":{"path":"相对路径","old_text":"精确匹配的旧代码片段","new_text":"替换后的新代码片段"}}\n'
         '{"action":"write_file","arguments":{"path":"相对路径","content":"完整文件内容"}}\n'
         '{"action":"run_command","arguments":{"command":["命令","参数",...]}}\n'
         '{"action":"run_tests","arguments":{}}\n'
-        '{"action":"finish_task","arguments":{"summary":"完成说明"}}\n'
+        '{"action":"finish_task","arguments":{"summary":"给用户的最终回复或修改总结"}}\n'
     )
 
-    def __init__(self, readme=""):
+    def __init__(self, readme="", instruction="", chat_history=None, editable_files=None):
         self.readme = readme or ""
+        self.instruction = (instruction or "").strip()
+        self.chat_history = list(chat_history or [])
+        self.editable_files = list(editable_files or [])
         self.token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     def next_action(self, context, history):
         if agent_mode() != "live":
             raise RuntimeError("未配置 LLM_API_KEY，无法用真实模型驱动 harness")
         system = (
-            "你是 AI Coding 平台里的自主编程 Agent，要独立完成一道编程题。"
-            "通过调用工具观察和修改工作区、运行测试，最终在所有测试通过后调用 finish_task。"
-            "工作流程：1) 先用 read_file 阅读需要修改的代码和测试文件；2) 用 run_tests 复现当前失败用例；"
-            "3) 用 write_file 写入修复后的完整代码；4) 再次用 run_tests 验证通过；5) 调用 finish_task 总结修改。"
-            "注意：write_file 的 content 必须是完整文件内容，JSON 必须合法转义。"
+            "你是嵌入在 IDE 中的自主编程 Agent（类似 Claude Code / Codex）。"
+            "你可以直接调用工具查看项目文件、修改源码文件并运行测试，从而完成用户的编程指令。\n"
+            "工作原则：\n"
+            "1) 如果用户要求修复 bug、实现功能、重构或修改文件：先用 read_file 阅读相关源码和测试文件；"
+            "修改已有文件优先使用 edit_file（只需传入要替换的局部 old_text 与 new_text，更准确且不易出错），新建文件或整体重写时使用 write_file；"
+            "随后用 run_tests 验证，若测试失败则继续定位并修复，直到通过后再调用 finish_task 简洁总结修改内容与测试结果。\n"
+            "2) 如果用户只是提问、要求解释代码或咨询思路而未要求改代码：按需 read_file 后直接调用 finish_task 回答，不要擅自修改文件。\n"
+            "3) 只允许修改可编辑的源码文件（或在其源码目录下新建文件），禁止修改只读测试文件或 README。\n"
+            "4) 每步严格只输出一个合法 JSON 对象，字符串中的换行和引号必须正确转义。"
             "\n\n" + self.ACTION_SCHEMA
         )
         files = context.get("files") or []
-        user = (
-            f"题目：{context.get('task', '')}\n"
-            f"题目说明(README)：\n{self.readme[:2500]}\n"
-            "当前工作区文件：\n" + ("\n".join(str(f) for f in files[:200]) or "(空)") + "\n"
-            f"执行历史：\n{self._recent_history(history)}\n"
-            "请输出下一步要执行的一个动作（只输出 JSON 对象）。"
-        )
+        parts = [f"题目：{context.get('task', '')}"]
+        if self.instruction:
+            parts.append(f"用户最新指令：\n{self.instruction}")
+        if self.editable_files:
+            parts.append("可编辑文件（其余初始文件为只读）：" + ", ".join(self.editable_files))
+        if self.chat_history:
+            chat_lines = []
+            for item in self.chat_history[-6:]:
+                role = "用户" if item.get("role") == "user" else "助手"
+                chat_lines.append(f"{role}：{str(item.get('content', ''))[:600]}")
+            parts.append("最近对话：\n" + "\n".join(chat_lines))
+        parts.append(f"题目说明(README)：\n{self.readme[:2500]}")
+        parts.append("当前工作区文件：\n" + ("\n".join(str(f) for f in files[:200]) or "(空)"))
+        parts.append(f"本轮执行历史：\n{self._recent_history(history)}")
+        parts.append("请输出下一步要执行的一个动作（只输出 JSON 对象）。")
+        user = "\n\n".join(parts)
+        call_kwargs = {"max_tokens": 4096}
+        if "json_mode" in inspect.signature(call_qwen).parameters:
+            call_kwargs["json_mode"] = True
         answer, usage = asyncio.run(call_qwen(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            max_tokens=2400,
+            **call_kwargs,
         ))
         if isinstance(usage, dict):
             for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -2285,7 +2312,7 @@ class QwenModelController:
             content = str(result.get("content", ""))
             suffix = "\n...(已截断)" if len(content) > 4000 or result.get("truncated") else ""
             return f"path={result.get('path')}\n```text\n{content[:4000]}{suffix}\n```"
-        if tool == "write_file":
+        if tool in ("write_file", "edit_file"):
             diff = str(result.get("diff", ""))
             return f"path={result.get('path')} changed={result.get('changed')}\ndiff:\n{diff[:1500]}"
         if tool in ("run_tests", "run_command"):
@@ -2320,6 +2347,8 @@ class QwenModelController:
                 args = d.get("arguments") or {}
                 if act == "write_file":
                     lines.append(f"[步骤{d.get('step', '?')} 动作 write_file] path={args.get('path')} ({len(str(args.get('content', '')))} chars)")
+                elif act == "edit_file":
+                    lines.append(f"[步骤{d.get('step', '?')} 动作 edit_file] path={args.get('path')}")
                 else:
                     lines.append(f"[步骤{d.get('step', '?')} 动作 {act}] {QwenModelController._summarize(args, 400)}")
         return "\n".join(lines) or "(无)"
@@ -2327,15 +2356,31 @@ class QwenModelController:
     @staticmethod
     def _parse_action(text):
         text = (text or "").strip()
+        if not text:
+            raise ValueError("模型未返回 JSON 动作：(空)")
+        decoder = json.JSONDecoder()
+        first_dict = None
+        idx = 0
+        while True:
+            pos = text.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                obj, end = decoder.raw_decode(text, pos)
+                if isinstance(obj, dict):
+                    if isinstance(obj.get("action"), str):
+                        return obj
+                    if first_dict is None:
+                        first_dict = obj
+                idx = max(pos + 1, end)
+            except json.JSONDecodeError:
+                idx = pos + 1
+        if first_dict is not None:
+            return first_dict
         start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
+        if start == -1:
             raise ValueError(f"模型未返回 JSON 动作：{text[:500]}")
-        raw = text[start:end + 1]
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"模型动作 JSON 解析失败：{raw[:500]}") from exc
+        raise ValueError(f"模型动作 JSON 解析失败：{text[start:start + 500]}")
 
 
 class HarnessStart(BaseModel):
@@ -2380,6 +2425,282 @@ def _cleanup_harness_runs(grace_seconds=300):
             HARNESS_RUNS.pop(rid, None)
 
 
+def _harness_temp_dir():
+    """Put temporary harness workspaces outside the project tree so uvicorn --reload never restarts on edits."""
+    root = Path(tempfile.gettempdir()) / "tracelab_harness_runs" / str(uuid.uuid4())
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _validate_agent_write_path(task, raw_path):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("path is required")
+    normalized = raw_path.strip().replace("\\", "/")
+    if normalized in task["starter"] and normalized not in task["editable"]:
+        raise ValueError(f"文件 {normalized} 为只读文件，不可修改")
+    try:
+        return validate_workspace_path(task, normalized)
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+
+
+def _apply_session_file_write(sid, task, path, content, *, source="agent"):
+    """Persist an agent file edit directly to the active session DB, audit log and Git repo."""
+    r = row_or_404(sid)
+    if r["status"] != "active":
+        raise ValueError("考试会话未处于进行中状态，无法修改文件")
+    directories = json.loads(r["workspace_dirs"] or "[]")
+    if path in directories:
+        raise ValueError(f"路径 {path} 已被文件夹占用")
+    files = json.loads(r["files"])
+    path_parts = PurePosixPath(path).parts
+    if any(PurePosixPath(*path_parts[:depth]).as_posix() in files for depth in range(1, len(path_parts))):
+        raise ValueError(f"路径 {path} 的上级目录已被文件占用")
+    created = path not in files
+    old = files.get(path, "")
+    changed = created or old != content
+    diff_lines = list(difflib.unified_diff(old.splitlines(), content.splitlines(), lineterm=""))
+    added = sum(1 for x in diff_lines if x.startswith("+") and not x.startswith("+++"))
+    removed = sum(1 for x in diff_lines if x.startswith("-") and not x.startswith("---"))
+    if changed:
+        files[path] = content
+        directories = list(dict.fromkeys(directories + workspace_directories(task, path)))
+        with db() as conn:
+            conn.execute(
+                "UPDATE sessions SET files=?,workspace_dirs=?,revision=revision+1 WHERE id=?",
+                (json.dumps(files, ensure_ascii=False), json.dumps(directories, ensure_ascii=False), sid),
+            )
+            event(conn, sid, "code_edited", {
+                "path": path,
+                "added": added,
+                "removed": removed,
+                "created": created,
+                "source": source,
+                "diff": "\n".join(diff_lines)[:6000],
+            })
+        commit_session_file(sid, path, content)
+    current = row_or_404(sid)
+    return {
+        "path": path,
+        "content": content,
+        "revision": current["revision"],
+        "directories": json.loads(current["workspace_dirs"] or "[]"),
+        "created": created,
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+    }
+
+
+def _compact_harness_steps(events):
+    steps = []
+    for e in events:
+        d = e.detail or {}
+        if e.type == "model_action":
+            act = d.get("action", "")
+            args = d.get("arguments") or {}
+            summary = args.get("path", "") if act in ("read_file", "write_file", "edit_file") else (
+                " ".join(args.get("command") or []) if act == "run_command" else ""
+            )
+            steps.append({"type": "action", "step": d.get("step"), "action": act, "target": summary})
+        elif e.type == "tool_finished":
+            tool = d.get("tool", "")
+            r = d.get("result") or {}
+            info = {}
+            if tool in ("write_file", "edit_file"):
+                info = {"path": r.get("path"), "changed": r.get("changed"), "added": r.get("added", 0), "removed": r.get("removed", 0)}
+            elif tool == "read_file":
+                info = {"path": r.get("path"), "chars": len(str(r.get("content", "")))}
+            elif tool == "list_files":
+                info = {"count": len(r.get("files") or [])}
+            elif tool in ("run_tests", "run_command"):
+                info = {"exit_code": r.get("exit_code"), "sandbox": r.get("sandbox"), "timed_out": r.get("timed_out")}
+            steps.append({"type": "tool_result", "step": d.get("step"), "tool": tool, "info": info})
+        elif e.type in ("tool_error", "model_error"):
+            steps.append({"type": e.type, "step": d.get("step"), "error": str(d.get("error", ""))[:300]})
+    return steps
+
+
+class AgentLoopRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
+    max_steps: int = Field(default=12, ge=1, le=30)
+
+
+@app.post("/api/sessions/{sid}/agent/loop")
+async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
+    r, _ = authorize_session(request, sid)
+    require_active(r)
+    history_events = timeline(sid)
+    used = sum(1 for item in history_events if item["type"] == "agent_prompt")
+    if used >= r["ai_limit"]:
+        raise HTTPException(429, f"AI 使用次数已达到考官设置的上限（{r['ai_limit']} 次）")
+    task_obj = task_for(r["task_id"], r["task_version"])
+    mode = agent_mode()
+    model = llm_settings()["model"] if mode == "live" else None
+    with db() as conn:
+        event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode})
+
+    if mode != "live":
+        async def demo_stream():
+            yield sse_event("start", {"mode": "demo", "model": None, "run_id": None})
+            chunks = []
+            async for kind, value in stream_demo_agent_reply(data.prompt):
+                if kind == "delta":
+                    chunks.append(value)
+                    yield sse_event("delta", {"content": value})
+            answer = "".join(chunks)
+            with db() as conn:
+                event(conn, sid, "agent_reply", {"answer": answer, "mode": "demo", "model": None, "usage": {}})
+            yield sse_event("done", {"answer": answer, "mode": "demo", "model": None, "usage": {}, "changed_files": [], "steps": [], "status": "completed"})
+
+        return StreamingResponse(demo_stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+    recent_chat = []
+    for item in history_events:
+        if item["type"] == "agent_prompt":
+            recent_chat.append({"role": "user", "content": (item.get("detail") or {}).get("prompt", "")})
+        elif item["type"] == "agent_reply":
+            recent_chat.append({"role": "assistant", "content": (item.get("detail") or {}).get("answer", "")})
+
+    files = json.loads(r["files"])
+    run_root = _harness_temp_dir()
+    for rel_path, content in files.items():
+        target = run_root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    image, test_command = _harness_runtime_config(task_obj)
+    controller = QwenModelController(
+        readme=files.get("README.md") or task_obj["starter"].get("README.md", ""),
+        instruction=data.prompt,
+        chat_history=recent_chat,
+        editable_files=task_obj["editable"],
+    )
+    event_q: queue.Queue = queue.Queue()
+
+    def on_file_written(path: str, content: str, _diff: str) -> None:
+        update = _apply_session_file_write(sid, task_obj, path, content, source="agent")
+        event_q.put(("file_updated", update))
+
+    def on_event(ev: HarnessEvent) -> None:
+        if ev.type == "tool_finished" and (ev.detail or {}).get("tool") == "read_file":
+            # Avoid sending megabytes of file content over SSE; keep metadata only.
+            res = (ev.detail or {}).get("result") or {}
+            detail = {
+                "step": ev.detail.get("step"),
+                "tool": "read_file",
+                "result": {"path": res.get("path"), "chars": len(str(res.get("content", ""))), "truncated": bool(res.get("truncated"))},
+            }
+        elif ev.type == "model_action" and (ev.detail or {}).get("action") in ("write_file", "edit_file"):
+            args = (ev.detail or {}).get("arguments") or {}
+            detail = {"step": ev.detail.get("step"), "action": ev.detail.get("action"), "arguments": {"path": args.get("path", "")}}
+        else:
+            detail = ev.detail
+        event_q.put(("agent_event", {
+            "sequence": ev.sequence,
+            "type": ev.type,
+            "detail": detail,
+            "step": runner.current_step,
+            "max_steps": runner.max_steps,
+            "token_usage": dict(controller.token_usage),
+        }))
+
+    _cleanup_harness_runs()
+    runner = HarnessRunner(
+        run_root,
+        controller,
+        task=task_obj.get("title", ""),
+        mode="live",
+        max_steps=data.max_steps,
+        test_command=test_command,
+        image=image,
+        write_validator=lambda p: _validate_agent_write_path(task_obj, p),
+        on_file_written=on_file_written,
+        on_event=on_event,
+    )
+    runner.session_id = sid
+    runner.run_root = run_root
+    with HARNESS_RUNS_LOCK:
+        HARNESS_RUNS[runner.run_id] = runner
+
+    def execute_loop():
+        try:
+            runner.run()
+        finally:
+            shutil.rmtree(run_root, ignore_errors=True)
+            event_q.put(("finished", None))
+
+    threading.Thread(target=execute_loop, daemon=True).start()
+
+    async def live_stream():
+        yield sse_event("start", {"mode": "live", "model": model, "run_id": runner.run_id})
+        last_ping = time.monotonic()
+        try:
+            while True:
+                drained = False
+                while True:
+                    try:
+                        kind, payload = event_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    drained = True
+                    last_ping = time.monotonic()
+                    if kind == "finished":
+                        usage = dict(controller.token_usage)
+                        steps_trace = _compact_harness_steps(runner.events)
+                        if runner.status is RunStatus.COMPLETED:
+                            answer = (runner.result or {}).get("summary") or "已完成任务。"
+                        elif runner.status is RunStatus.ABORTED:
+                            answer = "已停止本次 Agent 执行。"
+                            if runner.changed_files:
+                                answer += f"（已保存对 {', '.join(runner.changed_files)} 的修改）"
+                        elif runner.status is RunStatus.TIMEOUT:
+                            answer = f"已达到最大步数限制（{runner.max_steps} 步），执行已停止。"
+                        else:
+                            answer = f"Agent 执行失败：{runner.error or '未知错误'}"
+                        with db() as conn:
+                            event(conn, sid, "agent_reply", {
+                                "answer": answer,
+                                "mode": "live",
+                                "model": model,
+                                "usage": usage,
+                                "changed_files": list(runner.changed_files),
+                                "steps": steps_trace,
+                                "status": runner.status.value,
+                                "run_id": runner.run_id,
+                            })
+                            event(conn, sid, "harness_completed", {
+                                "run_id": runner.run_id,
+                                "mode": "live",
+                                "status": runner.status.value,
+                                "error": runner.error,
+                                "steps": runner.current_step,
+                                "changed_files": list(runner.changed_files),
+                            })
+                        yield sse_event("done", {
+                            "answer": answer,
+                            "mode": "live",
+                            "model": model,
+                            "usage": usage,
+                            "changed_files": list(runner.changed_files),
+                            "steps": steps_trace,
+                            "status": runner.status.value,
+                            "run_id": runner.run_id,
+                        })
+                        return
+                    yield sse_event(kind, payload)
+                if not drained:
+                    if time.monotonic() - last_ping >= 10.0:
+                        last_ping = time.monotonic()
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(0.05)
+        except (asyncio.CancelledError, GeneratorExit):
+            runner.abort()
+            raise
+
+    return StreamingResponse(live_stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
 @app.post("/api/harness/runs")
 def start_harness(data: HarnessStart, request: Request):
     row, _ = authorize_session(request, data.session_id)
@@ -2391,15 +2712,18 @@ def start_harness(data: HarnessStart, request: Request):
     if data.mode == "live":
         if agent_mode() != "live":
             raise HTTPException(400, "未配置 LLM_API_KEY，无法用真实模型驱动 harness")
-        controller = QwenModelController(readme=task_obj["starter"].get("README.md", ""))
+        controller = QwenModelController(
+            readme=task_obj["starter"].get("README.md", ""),
+            instruction=data.task,
+            editable_files=task_obj["editable"],
+        )
     else:
         actions = data.actions or [{"action": "list_files"}, {"action": "finish_task", "arguments": {"summary": "demo completed"}}]
         controller = ScriptedModelController(actions)
     image, test_command = _harness_runtime_config(task_obj)
     _cleanup_harness_runs()
-    run_root = REPO_ROOT / "harness_runs" / str(uuid.uuid4())
-    run_root.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, run_root, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+    run_root = _harness_temp_dir()
+    shutil.copytree(source, run_root, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
     task_label = data.task.strip() or task_obj.get("title", "")
     runner = HarnessRunner(
         run_root,

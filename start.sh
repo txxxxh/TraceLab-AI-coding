@@ -15,4 +15,4 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 else
   echo "提示：Docker 尚未启动，暂时跳过评测镜像构建。"
 fi
-python -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
+python -m uvicorn app:app --host 127.0.0.1 --port 8000

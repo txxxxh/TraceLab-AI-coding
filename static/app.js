@@ -20,91 +20,146 @@ let terminalHistory = [];
 let terminalHistoryIndex = 0;
 let terminalBusy = false;
 let agentStreaming = false;
-let harnessRunId=null,harnessTimer=null;
-const HARNESS_ACTIVE_STATES=['created','running','waiting_model','executing_tool'];
-const HARNESS_STATUS_LABELS={created:'已创建',running:'运行中',waiting_model:'等待模型',executing_tool:'执行工具',completed:'已完成',failed:'执行失败',aborted:'已中止',timeout:'已超时'};
-function formatHarnessEvent(e){
-  const d=e.detail||{};
-  if(e.type==='run_started') return `${e.sequence}. [开始] mode=${d.mode||'scripted'} task=${d.task||''}`;
-  if(e.type==='model_action') return `${e.sequence}. [步骤${d.step||'?'} 动作] ${d.action} ${d.action==='write_file'?`(path=${d.arguments?.path||''})`:JSON.stringify(d.arguments||{})}`;
-  if(e.type==='tool_finished'){
-    const r=d.result||{};
-    if(d.tool==='list_files') return `${e.sequence}. [工具完成] list_files -> ${(r.files||[]).length} 个文件`;
-    if(d.tool==='read_file') return `${e.sequence}. [工具完成] read_file -> ${r.path||''} (${(r.content||'').length} chars)`;
-    if(d.tool==='write_file') return `${e.sequence}. [工具完成] write_file -> ${r.path||''} (${r.changed?'已修改':'无变化'})`;
-    if(d.tool==='run_tests'||d.tool==='run_command') return `${e.sequence}. [工具完成] ${d.tool} -> exit=${r.exit_code} sandbox=${r.sandbox}${r.timed_out?' (超时)':''}`;
-    return `${e.sequence}. [工具完成] ${d.tool}`;
+let activeAgentRunId = null;
+let agentStopping = false;
+const aiFileDiffs = new Map();
+
+function computeLineDiff(oldText, newText){
+  const a=oldText===''?[]:oldText.split(/\r?\n/);
+  const b=newText===''?[]:newText.split(/\r?\n/);
+  // Trim common prefix & suffix for speed
+  let prefix=0;
+  while(prefix<a.length&&prefix<b.length&&a[prefix]===b[prefix]) prefix++;
+  let suffix=0;
+  while(suffix<a.length-prefix&&suffix<b.length-prefix&&a[a.length-1-suffix]===b[b.length-1-suffix]) suffix++;
+  const ma=a.slice(prefix, a.length-suffix);
+  const mb=b.slice(prefix, b.length-suffix);
+  const ops=[];
+  for(let i=0;i<prefix;i++) ops.push({type:'context', oldLine:i+1, newLine:i+1, text:a[i]});
+  if(ma.length*mb.length>400000){
+    // Fallback for huge files
+    ma.forEach((line,i)=>ops.push({type:'del', oldLine:prefix+i+1, newLine:null, text:line}));
+    mb.forEach((line,j)=>ops.push({type:'add', oldLine:null, newLine:prefix+j+1, text:line}));
+  }else{
+    const n=ma.length, m=mb.length;
+    const dp=Array.from({length:n+1},()=>new Int32Array(m+1));
+    for(let i=n-1;i>=0;i--){
+      for(let j=m-1;j>=0;j--){
+        dp[i][j]=ma[i]===mb[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+      }
+    }
+    let i=0,j=0;
+    while(i<n||j<m){
+      if(i<n&&j<m&&ma[i]===mb[j]){
+        ops.push({type:'context', oldLine:prefix+i+1, newLine:prefix+j+1, text:ma[i]});
+        i++;j++;
+      }else if(i<n&&(j===m||dp[i+1][j]>=dp[i][j+1])){
+        ops.push({type:'del', oldLine:prefix+i+1, newLine:null, text:ma[i]});
+        i++;
+      }else{
+        ops.push({type:'add', oldLine:null, newLine:prefix+j+1, text:mb[j]});
+        j++;
+      }
+    }
   }
-  if(e.type==='tool_error') return `${e.sequence}. [工具错误] ${d.tool}: ${d.error||''}`;
-  if(e.type==='model_error') return `${e.sequence}. [模型格式错误] ${d.error||''}`;
-  if(e.type==='abort_requested') return `${e.sequence}. [收到中止请求]`;
-  if(e.type==='run_completed') return `${e.sequence}. [完成] ${d.summary||''}`;
-  if(e.type==='run_aborted'||e.type==='run_failed'||e.type==='run_timeout') return `${e.sequence}. [${e.type}] ${d.error||''}`;
+  for(let k=0;k<suffix;k++){
+    const oi=a.length-suffix+k, ni=b.length-suffix+k;
+    ops.push({type:'context', oldLine:oi+1, newLine:ni+1, text:a[oi]});
+  }
+  return ops;
+}
+
+function renderAiDiffView(){
+  const banner=$('aiDiffBanner');
+  const codeSurface=$('codeSurface');
+  const diffSurface=$('diffSurface');
+  if(!banner||!codeSurface||!diffSurface) return;
+  const entry=currentFile?aiFileDiffs.get(currentFile):null;
+  if(!entry){
+    banner.classList.add('hidden');
+    diffSurface.classList.add('hidden');
+    codeSurface.classList.remove('hidden');
+    return;
+  }
+  banner.classList.remove('hidden');
+  $('aiDiffStats').innerHTML=`<span class="stat-add">+${entry.added}</span><span class="stat-del">-${entry.removed}</span>`;
+  $('toggleDiffViewBtn').textContent=entry.showDiff?'编辑代码':'查看红绿对比';
+  if(!entry.showDiff){
+    diffSurface.classList.add('hidden');
+    codeSurface.classList.remove('hidden');
+    return;
+  }
+  const rows=computeLineDiff(entry.oldContent, entry.newContent);
+  diffSurface.innerHTML=rows.map(r=>{
+    const sign=r.type==='add'?'+':r.type==='del'?'-':' ';
+    const oldN=r.oldLine??'';
+    const newN=r.newLine??'';
+    return `<div class="diff-line ${r.type}"><span class="diff-num">${oldN}</span><span class="diff-num">${newN}</span><span class="diff-sign">${sign}</span><span class="diff-code">${escapeHTML(r.text)||' '}</span></div>`;
+  }).join('');
+  codeSurface.classList.add('hidden');
+  diffSurface.classList.remove('hidden');
+  const firstChange=diffSurface.querySelector('.diff-line.add, .diff-line.del');
+  if(firstChange) firstChange.scrollIntoView({block:'center'});
+}
+
+function formatAgentStepLine(ev){
+  const d=ev.detail||{};
+  if(ev.type==='model_action'){
+    const act=d.action||'';
+    const args=d.arguments||{};
+    if(act==='read_file') return {kind:'action', text:`读取 ${args.path||''}`};
+    if(act==='edit_file') return {kind:'action', text:`编辑 ${args.path||''}`};
+    if(act==='write_file') return {kind:'action', text:`写入 ${args.path||''}`};
+    if(act==='list_files') return {kind:'action', text:'查看工作区文件'};
+    if(act==='run_tests') return {kind:'action', text:'运行测试套件'};
+    if(act==='run_command') return {kind:'action', text:`执行命令 ${(args.command||[]).join(' ')}`};
+    if(act==='finish_task') return {kind:'action', text:'整理最终结果'};
+    return {kind:'action', text:`调用 ${act}`};
+  }
+  if(ev.type==='tool_finished'){
+    const r=d.result||{};
+    if(d.tool==='list_files') return {kind:'ok', text:`共 ${(r.files||[]).length} 个文件`};
+    if(d.tool==='read_file') return {kind:'ok', text:`已读取 ${r.path||''} (${r.chars ?? (r.content||'').length} 字符)`};
+    if(d.tool==='write_file'||d.tool==='edit_file'){
+      const delta=(r.added||r.removed)?` (+${r.added||0}/-${r.removed||0})`:'';
+      return {kind:'write', path:r.path||'', text:`已修改 ${r.path||''}${delta}`};
+    }
+    if(d.tool==='run_tests'||d.tool==='run_command'){
+      const ok=r.exit_code===0&&!r.timed_out;
+      const status=r.timed_out?'超时':r.exit_code===null?'未在沙箱执行':`exit ${r.exit_code}`;
+      return {kind:ok?'ok':'warn', text:`${d.tool==='run_tests'?'测试':'命令'}完成（${status}）`};
+    }
+    return {kind:'ok', text:`${d.tool} 完成`};
+  }
+  if(ev.type==='tool_error') return {kind:'err', text:`工具错误 (${d.tool||''})：${d.error||''}`};
+  if(ev.type==='model_error') return {kind:'err', text:`模型输出格式重试：${d.error||''}`};
+  if(ev.type==='abort_requested') return {kind:'warn', text:'正在停止 Agent Loop…'};
   return null;
 }
-function renderHarness(run){
-  const active=HARNESS_ACTIVE_STATES.includes(run.status);
-  const label=HARNESS_STATUS_LABELS[run.status]||run.status;
-  const stepText=run.step?` · 步骤 ${run.step}/${run.max_steps||20}`:'';
-  const st=$('harnessStatus');
-  st.textContent=label+stepText;
-  st.dataset.state=run.status;
-  $('startHarness').disabled=active;
-  $('abortHarness').disabled=!active;
-  const summaryParts=[];
-  if(run.score?.summary) summaryParts.push(`评测：${run.score.summary}`);
-  else if(run.result?.summary) summaryParts.push(`总结：${run.result.summary}`);
-  if(run.error) summaryParts.push(`错误：${run.error}`);
-  if(run.changed_files?.length) summaryParts.push(`修改文件：${run.changed_files.join(', ')}`);
-  if(run.token_usage?.total_tokens) summaryParts.push(`Token：${run.token_usage.total_tokens}`);
-  $('harnessSummary').textContent=summaryParts.join(' | ')||(active?'Harness 正在沙箱中执行…':'等待执行');
-  const lines=(run.events||[]).map(formatHarnessEvent).filter(Boolean);
-  const pre=$('harnessEvents');
-  pre.textContent=lines.join('\n')||'等待事件...';
-  pre.scrollTop=pre.scrollHeight;
-}
-function stopHarnessPolling(){if(harnessTimer){clearInterval(harnessTimer);harnessTimer=null;}}
-async function pollHarness(){
-  if(!harnessRunId)return;
-  try{
-    const run=await api(`/harness/runs/${harnessRunId}`);
-    renderHarness(run);
-    if(!HARNESS_ACTIVE_STATES.includes(run.status)&&run.finished_at) stopHarnessPolling();
-  }catch(e){
-    stopHarnessPolling();
-    notify('获取 Harness 状态失败：'+e.message);
-  }
-}
-async function startHarness(){
-  if(!session)return;
-  stopHarnessPolling();
-  const mode=$('harnessMode')?.value||'scripted';
-  const payload={session_id:session.id,mode,task:session.task?.title||'',max_steps:mode==='live'?12:10};
-  if(mode==='scripted'){
-    const entry=session.task?.editable?.[0]||'README.md';
-    payload.actions=[
-      {action:'list_files'},
-      {action:'read_file',arguments:{path:entry}},
-      {action:'run_tests',arguments:{timeout:20}},
-      {action:'finish_task',arguments:{summary:'脚本模式多步工具链验证完成'}}
-    ];
-  }
-  try{
-    const run=await api('/harness/runs',{method:'POST',body:JSON.stringify(payload)});
-    harnessRunId=run.run_id;
-    renderHarness(run);
-    harnessTimer=setInterval(pollHarness,500);
-  }catch(e){
-    notify('启动 Harness 失败：'+e.message);
-  }
-}
-async function abortHarness(){
-  if(!harnessRunId)return;
-  try{
-    renderHarness(await api(`/harness/runs/${harnessRunId}/abort`,{method:'POST'}));
-  }catch(e){
-    notify('中止 Harness 失败：'+e.message);
-  }
+
+function renderSavedStepsHtml(detail){
+  const steps=Array.isArray(detail?.steps)?detail.steps:[];
+  const changed=Array.isArray(detail?.changed_files)?detail.changed_files:[];
+  if(!steps.length&&!changed.length) return '';
+  const items=steps.map(s=>{
+    if(s.type==='action'){
+      return `<div class="agent-step-item action">▸ ${escapeHTML(s.action)}${s.target?' '+escapeHTML(s.target):''}</div>`;
+    }
+    if(s.type==='tool_result'){
+      const info=s.info||{};
+      if(s.tool==='write_file'||s.tool==='edit_file') return `<div class="agent-step-item write">✎ 已修改 ${escapeHTML(info.path||'')} (+${info.added||0}/-${info.removed||0})</div>`;
+      if(s.tool==='run_tests'||s.tool==='run_command') return `<div class="agent-step-item ${info.exit_code===0?'ok':'warn'}">✓ ${escapeHTML(s.tool)} (exit ${info.exit_code ?? 'N/A'})</div>`;
+      if(s.tool==='read_file') return `<div class="agent-step-item ok">✓ 读取 ${escapeHTML(info.path||'')}</div>`;
+      if(s.tool==='list_files') return `<div class="agent-step-item ok">✓ 列出 ${info.count||0} 个文件</div>`;
+    }
+    if(s.type==='tool_error'||s.type==='model_error'){
+      return `<div class="agent-step-item err">! ${escapeHTML(s.error||'')}</div>`;
+    }
+    return '';
+  }).filter(Boolean).join('');
+  const chips=changed.map(p=>`<button type="button" class="agent-file-chip" data-open-file="${escapeHTML(p)}">✎ ${escapeHTML(p)}</button>`).join('');
+  const summaryLabel=changed.length?`执行过程 · 修改 ${changed.length} 个文件`:`执行过程 · ${steps.length} 条记录`;
+  return `<details class="agent-steps-history"><summary>${escapeHTML(summaryLabel)}</summary><div class="agent-loop-steps">${items}</div>${chips?`<div class="agent-changed-files">${chips}</div>`:''}</details>`;
 }
 
 function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -157,7 +212,16 @@ function updateHeader() {
   }
   $('submitBtn').disabled = !session||session.status==='submitted';
   const locked=!session||session.status!=='active'||timeIsUp();
-  $('sendPrompt').disabled = locked||agentStreaming||session.ai_used>=session.ai_limit;
+  const sendBtn=$('sendPrompt');
+  if(agentStreaming){
+    sendBtn.textContent=agentStopping?'停止中…':'停止';
+    sendBtn.classList.add('stop-mode');
+    sendBtn.disabled=!activeAgentRunId||agentStopping;
+  }else{
+    sendBtn.textContent='发送';
+    sendBtn.classList.remove('stop-mode');
+    sendBtn.disabled=locked||session.ai_used>=session.ai_limit;
+  }
   $('agentPrompt').disabled = locked||agentStreaming||session.ai_used>=session.ai_limit;
   $('analysisNotes').readOnly = locked;
   $('runTestsBtn').disabled = locked;
@@ -237,7 +301,7 @@ function renderFileTree(){
     parts.slice(0,-1).forEach(part=>node=node.folders.get(part));
     node.files.push(path);
   });
-  const fileEntry=path=>{const name=path.split('/').at(-1);const icon=fileAppearance(path);const active=path===currentFile?' active':'';const depth=path.split('/').length-1;return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${icon.kind}">${icon.label}</span>${escapeHTML(name)}</button>`;};
+  const fileEntry=path=>{const name=path.split('/').at(-1);const icon=fileAppearance(path);const active=path===currentFile?' active':'';const depth=path.split('/').length-1;const diffInfo=aiFileDiffs.get(path);const badge=diffInfo?`<span class="file-diff-dot">+${diffInfo.added}/-${diffInfo.removed}</span>`:'';return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${icon.kind}">${icon.label}</span>${escapeHTML(name)}${badge}</button>`;};
   const folderEntry=node=>`<div class="tree-node"><button class="tree-folder${node.path===selectedFolder?' selected':''}" style="padding-left:${12+(node.path.split('/').length-1)*12}px" data-folder="${escapeHTML(node.path)}"><span class="folder-caret">▾</span><span>${escapeHTML(node.path.split('/').at(-1))}</span></button><div class="tree-children">${[...node.folders.values()].map(folderEntry).join('')}${node.files.map(fileEntry).join('')}</div></div>`;
   tree.innerHTML=`${root.files.map(fileEntry).join('')}${[...root.folders.values()].map(folderEntry).join('')}`;
   tree.querySelectorAll('.file-entry').forEach(el=>el.addEventListener('click',()=>changeFile(el.dataset.file)));
@@ -274,6 +338,7 @@ function renderFile() {
   document.querySelectorAll('.file-entry').forEach(el=>el.classList.toggle('active',el.dataset.file===currentFile));
   lastSavedCode=session.files[currentFile];
   countLines();
+  renderAiDiffView();
 }
 function updateMiniTest(){
   const r=session?.last_result;
@@ -284,11 +349,16 @@ function updateMiniTest(){
 function drawChat(){
   const e=session?.events||[];
   const messages=e.filter(x=>x.type==='agent_prompt'||x.type==='agent_reply');
-  if (!messages.length) {$('agentChat').innerHTML='<div class="chat-start"><strong>AI 助手</strong><p>可用于解释代码、分析报错和讨论测试方法。</p></div>';return;}
+  if (!messages.length) {$('agentChat').innerHTML='<div class="chat-start"><strong>AI 助手</strong><p>可直接读取项目文件、修改源码并运行测试。输入指令后将自动执行 Agent Loop 直到完成。</p></div>';return;}
   $('agentChat').innerHTML=messages.map(ev=>{
     const isUser=ev.type==='agent_prompt';
-    return `<div class="bubble ${isUser?'user':'bot'}"><div class="bubble-label">${isUser?'YOU':ev.detail.mode==='demo'?'✦ DEMO AGENT':`✦ 千问 · ${escapeHTML(ev.detail.model || 'qwen-flash')}`}</div><div class="bubble-body">${escapeHTML(isUser?ev.detail.prompt:ev.detail.answer)}</div></div>`;
+    const label=isUser?'YOU':ev.detail.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${escapeHTML(ev.detail.model || 'qwen-flash')}`;
+    const traceHtml=isUser?'':renderSavedStepsHtml(ev.detail);
+    return `<div class="bubble ${isUser?'user':'bot'}"><div class="bubble-label">${label}</div>${traceHtml}<div class="bubble-body">${escapeHTML(isUser?ev.detail.prompt:ev.detail.answer)}</div></div>`;
   }).join('');
+  $('agentChat').querySelectorAll('[data-open-file]').forEach(btn=>{
+    btn.addEventListener('click',()=>{if(session?.files&&Object.prototype.hasOwnProperty.call(session.files,btn.dataset.openFile))changeFile(btn.dataset.openFile);});
+  });
   $('agentChat').scrollTop=$('agentChat').scrollHeight;
 }
 async function refresh(){ if(!session)return;session=await api('/sessions/'+session.id);updateHeader();updateMiniTest(); }
@@ -300,6 +370,7 @@ async function enterExam(){
     session=await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode})});
     localStorage.setItem('tracelabSession',session.id);
     currentFile=session.task.editable[0];lastSavedNotes=session.notes;
+    aiFileDiffs.clear();
     resetWorkbench();
     displayOverlay(false);renderTask();renderFileTree();renderFile();
     $('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
@@ -478,13 +549,17 @@ function appendStreamingBubbles(prompt){
   const botLabel=document.createElement('div');
   botLabel.className='bubble-label';
   botLabel.textContent=agentBubbleLabel(session?.agent_mode||'demo',session?.agent_model);
+  const statusEl=document.createElement('div');
+  statusEl.className='agent-loop-status hidden';
+  const stepsEl=document.createElement('div');
+  stepsEl.className='agent-loop-steps hidden';
   const botBody=document.createElement('div');
   botBody.className='bubble-body';
-  botBubble.append(botLabel,botBody);
+  botBubble.append(botLabel,statusEl,stepsEl,botBody);
 
   chat.append(userBubble,botBubble);
   chat.scrollTop=chat.scrollHeight;
-  return {bubbleEl:botBubble,labelEl:botLabel,bodyEl:botBody};
+  return {bubbleEl:botBubble,labelEl:botLabel,statusEl,stepsEl,bodyEl:botBody};
 }
 function parseSseBlock(block){
   let eventName='message';
@@ -515,6 +590,8 @@ async function consumeAgentStream(path, payload, handlers){
     const parsed=parseSseBlock(block);
     if(!parsed)return;
     if(parsed.event==='start')handlers.onStart?.(parsed.data);
+    else if(parsed.event==='agent_event')handlers.onAgentEvent?.(parsed.data);
+    else if(parsed.event==='file_updated')handlers.onFileUpdated?.(parsed.data);
     else if(parsed.event==='delta')handlers.onDelta?.(parsed.data);
     else if(parsed.event==='done'){finished=true;handlers.onDone?.(parsed.data);}
     else if(parsed.event==='error')throw new Error(parsed.data?.detail||'Agent 流式输出失败');
@@ -539,27 +616,98 @@ async function consumeAgentStream(path, payload, handlers){
   if(buffer.trim())dispatch(buffer);
   if(!finished)throw new Error('连接已中断，未收到完整回复');
 }
+async function stopAgentLoop(){
+  if(!activeAgentRunId||agentStopping)return;
+  agentStopping=true;
+  updateHeader();
+  try{
+    await api(`/harness/runs/${activeAgentRunId}/abort`,{method:'POST'});
+  }catch(e){
+    notify('停止失败：'+e.message);
+  }
+}
 async function sendPrompt(){
-  if(!session||session.status!=='active'||agentStreaming)return;
+  if(agentStreaming){await stopAgentLoop();return;}
+  if(!session||session.status!=='active')return;
   const field=$('agentPrompt');const prompt=field.value.trim();if(!prompt)return;
-  field.value='';agentStreaming=true;updateHeader();
+  field.value='';agentStreaming=true;activeAgentRunId=null;agentStopping=false;updateHeader();
   const streamUI=appendStreamingBubbles(prompt);
+  const turnBaseline={...(session.files||{})};
   try{
     await flushAll();
-    await consumeAgentStream(`/sessions/${session.id}/agent/stream`,{prompt},{
-      onStart:(data)=>{streamUI.labelEl.textContent=agentBubbleLabel(data.mode,data.model);},
+    Object.assign(turnBaseline, session.files||{});
+    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt},{
+      onStart:(data)=>{
+        streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'qwen-flash'}`;
+        activeAgentRunId=data.run_id||null;
+        if(data.mode==='live'){
+          streamUI.statusEl.classList.remove('hidden');
+          streamUI.statusEl.textContent='Agent Loop 启动中…';
+        }
+        updateHeader();
+      },
+      onAgentEvent:(ev)=>{
+        streamUI.statusEl.classList.remove('hidden');
+        const stepPart=ev.step?`步骤 ${ev.step}/${ev.max_steps||12}`:'执行中';
+        const tokPart=ev.token_usage?.total_tokens?` · ${ev.token_usage.total_tokens} tokens`:'';
+        if(ev.type==='model_request') streamUI.statusEl.textContent=`思考中 · ${stepPart}${tokPart}`;
+        else if(ev.type==='tool_started') streamUI.statusEl.textContent=`执行 ${ev.detail?.tool||''} · ${stepPart}${tokPart}`;
+        else if(ev.type==='tool_finished') streamUI.statusEl.textContent=`完成 ${ev.detail?.tool||''} · ${stepPart}${tokPart}`;
+        const formatted=formatAgentStepLine(ev);
+        if(formatted){
+          streamUI.stepsEl.classList.remove('hidden');
+          const row=document.createElement('div');
+          row.className=`agent-step-item ${formatted.kind}`;
+          row.textContent=(formatted.kind==='action'?'▸ ':formatted.kind==='write'?'✎ ':formatted.kind==='err'?'! ':'✓ ')+formatted.text;
+          streamUI.stepsEl.appendChild(row);
+          $('agentChat').scrollTop=$('agentChat').scrollHeight;
+        }
+      },
+      onFileUpdated:(upd)=>{
+        if(!session||!upd?.path)return;
+        const oldContent=Object.prototype.hasOwnProperty.call(turnBaseline,upd.path)?turnBaseline[upd.path]:(session.files[upd.path]??'');
+        const diffOps=computeLineDiff(oldContent, upd.content);
+        const added=diffOps.filter(x=>x.type==='add').length;
+        const removed=diffOps.filter(x=>x.type==='del').length;
+        aiFileDiffs.set(upd.path,{oldContent,newContent:upd.content,added,removed,showDiff:true});
+        session.files[upd.path]=upd.content;
+        session.revision=upd.revision;
+        if(Array.isArray(upd.directories)) session.directories=upd.directories;
+        renderFileTree();
+        if(upd.path===currentFile){
+          $('codeEditor').value=upd.content;
+          lastSavedCode=upd.content;
+          countLines();
+          setSaveState('● AI 已修改');
+          renderAiDiffView();
+        }else{
+          notify(`AI 已${upd.created?'新建':'修改'} ${upd.path} (+${added}/-${removed})`);
+        }
+        saveLocalDraft();
+      },
       onDelta:(data)=>{
         if(data.content){
           streamUI.bodyEl.textContent+=data.content;
           $('agentChat').scrollTop=$('agentChat').scrollHeight;
         }
       },
-      onDone:()=>{streamUI.bubbleEl.classList.remove('streaming');},
+      onDone:(data)=>{
+        streamUI.bubbleEl.classList.remove('streaming');
+        if(data.answer&&!streamUI.bodyEl.textContent){
+          streamUI.bodyEl.textContent=data.answer;
+        }
+        if(data.mode==='live'){
+          const changedCount=(data.changed_files||[]).length;
+          const tokPart=data.usage?.total_tokens?` · ${data.usage.total_tokens} tokens`:'';
+          const stateLabel=data.status==='completed'?'已完成':data.status==='aborted'?'已停止':data.status==='timeout'?'已达步数上限':'执行结束';
+          streamUI.statusEl.textContent=`${stateLabel}${changedCount?` · 修改 ${changedCount} 个文件`:''}${tokPart}`;
+        }
+      },
     });
-    await refresh();drawChat();
+    await refresh();renderFileTree();renderFile();drawChat();
   }
-  catch(e){notify('Agent 请求失败：'+e.message);await refresh();drawChat();}
-  finally{agentStreaming=false;updateHeader();}
+  catch(e){notify('Agent 请求失败：'+e.message);await refresh();renderFileTree();renderFile();drawChat();}
+  finally{agentStreaming=false;activeAgentRunId=null;agentStopping=false;updateHeader();}
 }
 function confirmDialog(title,msg,action){
   submitConfirmAction=action;$('confirmTitle').textContent=title;$('confirmMessage').textContent=msg;$('confirmOverlay').classList.remove('hidden');
@@ -571,9 +719,34 @@ async function submit(){
   catch(e){notify('提交失败：'+e.message);updateHeader();}
 }
 function setup(){
-  $('startHarness').addEventListener('click',startHarness);$('abortHarness').addEventListener('click',abortHarness);
   document.querySelectorAll('.file-entry').forEach(x=>x.addEventListener('click',()=>changeFile(x.dataset.file)));
   $('codeEditor').addEventListener('input',()=>{countLines();scheduleCodeSave();});
+  $('toggleDiffViewBtn').addEventListener('click',()=>{
+    const entry=aiFileDiffs.get(currentFile);
+    if(!entry)return;
+    entry.showDiff=!entry.showDiff;
+    renderAiDiffView();
+    if(!entry.showDiff)$('codeEditor').focus();
+  });
+  $('acceptAiDiffBtn').addEventListener('click',()=>{
+    if(!currentFile)return;
+    aiFileDiffs.delete(currentFile);
+    renderFileTree();
+    renderAiDiffView();
+    $('codeEditor').focus();
+  });
+  $('undoAiDiffBtn').addEventListener('click',async()=>{
+    const entry=aiFileDiffs.get(currentFile);
+    if(!entry||!session||session.status!=='active')return;
+    $('codeEditor').value=entry.oldContent;
+    session.files[currentFile]=entry.oldContent;
+    aiFileDiffs.delete(currentFile);
+    renderFileTree();
+    renderAiDiffView();
+    countLines();
+    await saveCode();
+    notify(`已撤销 AI 对 ${currentFile} 的修改`);
+  });
   $('codeEditor').addEventListener('scroll',()=>{$('lineGutter').scrollTop=$('codeEditor').scrollTop;});
   $('codeEditor').addEventListener('keydown',(e)=>{if(e.key==='Tab'&&!e.shiftKey&&!$('codeEditor').readOnly){e.preventDefault();const t=e.target;const s=t.selectionStart;const end=t.selectionEnd;t.setRangeText('    ',s,end,'end');t.dispatchEvent(new Event('input'));}});
   $('analysisNotes').addEventListener('input',scheduleNoteSave);
@@ -670,6 +843,7 @@ async function showHistory(){
 }
 async function showVersions(){
   if(!session)return;$('versionsOverlay').classList.remove('hidden');$('versionList').innerHTML='<div class="version-empty">正在加载…</div>';$('versionCode').textContent='选择一个版本查看代码';
-  try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(currentFile)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
+  const targetPath=isEditableFile(currentFile)?currentFile:(session.task.editable[0]||currentFile);
+  try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(targetPath)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
 }
 boot();

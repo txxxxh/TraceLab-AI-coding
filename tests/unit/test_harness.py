@@ -171,6 +171,58 @@ def test_run_command_refuses_without_docker(monkeypatch, tmp_path):
     assert res["sandbox"] is False and res["exit_code"] is None and not marker.exists()
 
 
+def test_runner_write_validator_and_callbacks(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    written = []
+    seen_events = []
+
+    def validator(path: str) -> str:
+        if path.startswith("tests/"):
+            raise ValueError("只读测试文件不可修改")
+        return path
+
+    controller = ScriptedModelController([
+        {"action": "write_file", "arguments": {"path": "tests/test_main.py", "content": "hacked"}},
+        {"action": "write_file", "arguments": {"path": "app/main.py", "content": "x = 2\n"}},
+        {"action": "finish_task", "arguments": {"summary": "updated"}},
+    ])
+    runner = HarnessRunner(
+        tmp_path,
+        controller,
+        write_validator=validator,
+        on_file_written=lambda p, c, d: written.append((p, c)),
+        on_event=lambda ev: seen_events.append(ev.type),
+    )
+    runner.run()
+    assert runner.status is RunStatus.COMPLETED
+    assert runner.finished_at is not None
+    assert not (tmp_path / "tests" / "test_main.py").exists()
+    assert written == [("app/main.py", "x = 2\n")]
+    assert "tool_error" in seen_events and "run_completed" in seen_events
+
+
+def test_runner_edit_file_partial_replace_and_errors(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    written = []
+    controller = ScriptedModelController([
+        {"action": "edit_file", "arguments": {"path": "app/calc.py", "old_text": "not found", "new_text": "x"}},
+        {"action": "edit_file", "arguments": {"path": "app/calc.py", "old_text": "return a - b", "new_text": "return a + b"}},
+        {"action": "finish_task", "arguments": {"summary": "fixed add"}},
+    ])
+    runner = HarnessRunner(
+        tmp_path,
+        controller,
+        on_file_written=lambda p, c, d: written.append((p, c)),
+    )
+    runner.run()
+    assert runner.status is RunStatus.COMPLETED
+    assert (tmp_path / "app" / "calc.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+    assert runner.changed_files == ["app/calc.py"]
+    assert written == [("app/calc.py", "def add(a, b):\n    return a + b\n")]
+
+
 @pytest.mark.skipif(not _docker_ready(), reason="需要可用的 Docker 守护进程")
 def test_runner_abort_in_docker(tmp_path):
     r = HarnessRunner(
