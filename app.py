@@ -436,7 +436,7 @@ TASK_FIELDS = {
     "id", "order", "role", "title", "level", "type", "tags", "duration_minutes",
     "description", "checklist", "starter", "editable", "hidden_tests", "entry",
     "runtime", "image", "hidden_test_path", "test_command", "hidden_test_command",
-    "test_count_per_suite",
+    "test_count_per_suite", "hidden_test_count",
 }
 
 
@@ -534,6 +534,10 @@ def validate_task_definition(data, expected_id=None):
     hidden_tests = task.get("hidden_tests")
     if not isinstance(hidden_tests, str) or not hidden_tests or len(hidden_tests) > 100_000:
         raise HTTPException(422, "hidden_tests 必须是 1 到 100000 个字符")
+    if "hidden_test_count" in task:
+        count = task["hidden_test_count"]
+        if type(count) is not int or not 1 <= count <= 1000:
+            raise HTTPException(422, "隐藏测试数量必须为 1 到 1000 的整数")
     runtime = task.get("runtime", "python")
     if not isinstance(runtime, str) or runtime not in {"python", "node", "c", "cpp"}:
         raise HTTPException(422, "runtime 仅支持 python、node、c 或 cpp")
@@ -1946,19 +1950,25 @@ def isolated_tests(task, files):
         hidden_file.parent.mkdir(parents=True, exist_ok=True)
         hidden_file.write_text(task["hidden_tests"], encoding="utf-8")
         hidden = run(hidden_command)
-        if hidden is None:
-            hidden = {"status": "runner_error", "passed": None, "total": None, "output": ""}
+        if hidden is None or hidden["total"] is None:
+            return runner_error("", hint)
+        # A timeout must not turn 3/3 public cases into a full pass.
+        if hidden["status"] == "timeout" and visible["total"] and not task.get("hidden_test_count"):
+            return hidden
+        if hidden["status"] == "timeout" and task.get("hidden_test_count"):
+            hidden["total"] = task["hidden_test_count"]
 
         vp, vt = visible["passed"] or 0, visible["total"] or 0
         hp, ht = hidden["passed"] or 0, hidden["total"] or 0
         total = vt + ht
         passed = vp + hp
         if total:
-            status = "passed" if passed == total else "failed"
+            status = "passed" if passed == total and visible["status"] == hidden["status"] == "passed" else "failed"
         else:
             status = "runner_error"
         summary = f"{passed}/{total} 项测试通过 · 公开 {vp}/{vt} · 隐藏 {hp}/{ht}"
-        output = (visible["output"] + "\n\n[隐藏测试]\n" + hidden["output"])[-9000:]
+        # Tracebacks can include the full input and expected output of a hidden case.
+        output = visible["output"][-8800:] + f"\n\n[隐藏测试] {hp}/{ht} · {hidden['status']}"
         return {"status": status, "summary": summary, "passed": passed, "total": total,
                 "visible_passed": vp, "visible_total": vt,
                 "hidden_passed": hp, "hidden_total": ht, "output": output}

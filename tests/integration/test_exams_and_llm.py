@@ -241,7 +241,8 @@ def test_recommendation_strictly_filters_each_role(examiner_client):
 def test_frontend_tasks_declare_node_isolation_runtime(candidate_client, isolated_app):
     client = candidate_client["client"]
     tasks = client.get("/api/tasks", params={"role": "前端工程师"}).json()
-    assert len(tasks) == 2
+    assert {"frontend-pagination", "frontend-deep-clone", "course-seat-plan", "course-seat-holds",
+            "course-cinema-ledger"} <= {t["id"] for t in tasks}
     assert all(t["runtime"] == "node" for t in tasks)
     assert all(t["image"] == "node:22-slim" for t in tasks)
     assert isolated_app.structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"

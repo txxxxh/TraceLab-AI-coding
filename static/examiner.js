@@ -56,7 +56,7 @@ function renderTaskPreview(task){
   $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
 }
 function fillTaskSelect(list,recommended){
-  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
+  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
   renderTaskPreview(list[0]);
 }
 function fillRoleSelect(list){
@@ -69,8 +69,7 @@ async function applyRoleRecommendation(){
     if(role){
       const recs=await api('/tasks/recommend?role='+encodeURIComponent(role));
       tasks=recs.map(r=>r.task);
-      $('taskSelect').innerHTML=recs.length?recs.map(r=>`<option value="${escapeHTML(r.task.id)}">${escapeHTML(r.task.title)} · 岗位匹配</option>`).join(''):'<option value="">该岗位暂无题目</option>';
-      renderTaskPreview(recs[0]?recs[0].task:null);
+      fillTaskSelect(tasks,true);
     }else{
       tasks=await api('/tasks');
       fillTaskSelect(tasks,false);
