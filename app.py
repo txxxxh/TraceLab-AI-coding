@@ -1966,7 +1966,7 @@ def isolated_tests(task, files):
 
         def run(command):
             """在受限容器内执行一次测试并解析通过/总数；Docker 异常时返回 None。"""
-            tmpfs_options = "/tmp:rw,nosuid,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
+            tmpfs_options = "/tmp:rw,nosuid,exec,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
             cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                    "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
@@ -1982,6 +1982,10 @@ def isolated_tests(task, files):
             except OSError:
                 return None
             output = (p.stdout + "\n" + p.stderr)[-9000:]
+            if (p.returncode == 125 and "docker:" in output.lower()) or (
+                p.returncode in (126, 127, 255) and output.lstrip().startswith(("exec /", "docker:"))
+            ):
+                return runner_error(output, hint)
             if runtime == "node":
                 total_match = re.search(r"# tests (\d+)", output)
                 pass_match = re.search(r"# pass (\d+)", output)
@@ -2093,7 +2097,7 @@ def run_terminal_container(work, task, command, cwd):
     default_images = {"python": PYTHON_RUNNER_IMAGE, "node": "node:22-slim",
                       "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
     image = task.get("image", default_images.get(runtime, PYTHON_RUNNER_IMAGE))
-    tmpfs_options = "/tmp:rw,nosuid,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
+    tmpfs_options = "/tmp:rw,nosuid,exec,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
     name = f"tracelab-term-{uuid.uuid4().hex}"
     docker_cmd = [
         "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",

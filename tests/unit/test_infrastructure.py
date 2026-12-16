@@ -215,7 +215,7 @@ def test_cpp_runner_uses_executable_tmpfs_and_parses_native_results(isolated_app
     task = get_task("backend-cpp-unique")
     result = isolated_app.isolated_tests(task, task["starter"])
     assert result["status"] == "passed" and result["passed"] == result["total"] == 6
-    assert "--tmpfs=/tmp:rw,nosuid,size=16m" in captured["command"]
+    assert "--tmpfs=/tmp:rw,nosuid,exec,size=16m" in captured["command"]
     assert "g++" in captured["command"][-1]
 
 

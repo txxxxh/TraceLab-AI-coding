@@ -238,7 +238,7 @@ class WorkspaceTools:
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
             "--user=65534:65534",
-            ("--tmpfs=/tmp:rw,nosuid,size=16m" if self.native_tests else "--tmpfs=/tmp:rw,nosuid,noexec,size=16m"),
+            ("--tmpfs=/tmp:rw,nosuid,exec,size=16m" if self.native_tests else "--tmpfs=/tmp:rw,nosuid,noexec,size=16m"),
             "--mount", f"type=bind,src={self.root},dst=/workspace,readonly",
             "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
             self.image, *command,

@@ -146,3 +146,13 @@ def test_project_assets_authorization_and_contents(
         owner.put(route.removesuffix("asset") + "file", json={"path": path, "content": "replace"}).status_code
         == 403
     )
+
+
+def test_missing_cpp_image_is_not_a_failed_submission(isolated_app, monkeypatch):
+    task = next(t for t in PROJECTS if t["runtime"] == "cpp")
+    monkeypatch.setattr(isolated_app.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(isolated_app.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+        returncode=125, stdout="", stderr="docker: Error response from daemon: No such image: gcc"))
+    result = isolated_app.isolated_tests(task, task["starter"])
+    assert result["status"] == "runner_error"
+    assert result["passed"] is None and result["total"] is None
