@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#181818" />
   <title>TraceLab · 编程考试</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216-3" />
+  <link rel="stylesheet" href="/static/style.css?v=20261216-6" />
   <link rel="stylesheet" href="/static/candidate-completion.css?v=20261104-3" />
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
@@ -49,6 +49,8 @@
         <div class="explorer-actions"><button id="newFileBtn" type="button" title="在源码目录新建文件">＋ 新建文件</button><button id="newFolderBtn" type="button" title="在源码目录新建文件夹">▱ 新建文件夹</button></div>
         <div class="workspace-heading"><span>▾</span><strong>EXAM WORKSPACE</strong><small id="workspaceFileCount">0</small></div>
         <div class="new-item-row hidden" id="newItemRow"><span id="newItemIcon">＋</span><input id="newItemPath" type="text" aria-label="新文件或文件夹的路径" spellcheck="false" /><button id="cancelNewItem" type="button" aria-label="取消新建">×</button></div>
+        <input id="repoSearch" type="search" class="hidden" aria-label="搜索工程文件" placeholder="搜索路径或代码" autocomplete="off">
+        <a id="assetLink" class="hidden" download>下载当前项目资源</a>
         <div id="fileTree" class="file-tree"></div>
         <p class="explorer-hint" id="workspaceHint">只能在源码目录中新建文件和文件夹</p>
         <div class="task-brief"><small>当前题目</small><strong id="taskBriefTitle">—</strong><button id="openTaskDetail">查看要求</button></div>
@@ -100,6 +102,6 @@
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><div class="history-actions" style="display:flex;gap:8px;align-items:center;"><button id="restoreVersionBtn" class="primary-btn" type="button">恢复此版本</button><button id="closeVersions" type="button">关闭</button></div></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-4"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-6"></script>
 </body>
 </html>

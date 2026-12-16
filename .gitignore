@@ -14,3 +14,5 @@ docs/superpowers/
 需求规格说明书模版.doc
 ~$规格说明书模版.doc
 AI coding平台 软件工程中期答辩(1).pptx
+# Large original data and model checkpoints. Install locally with scripts/import_coursework.py.
+/courseware/assets/

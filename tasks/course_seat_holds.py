@@ -12,16 +12,6 @@ TASK = project(
      '到达，同刻按输入顺序。先释放所有到期时间≤t的预订。hold 将空位锁定为 [user,t+ttl]，pay 把本人预订改为 [user,-1] 已售，cancel 取消本人预订，refund '
      '退本人已售票。user 非空，ttl 正，座号列表非空，越界、重复或任一状态不符整单失败，过期释放仍生效。返回 [逐事件成功标志列表(整数1/0),末次事件后所有座位状态]。最多 5 万座位、10 '
      '万个座号请求，避免每次全场扫描。'),
-    code=('export function solve(n,ttl,events) {\n'
-     '  const seats=Array(n).fill(["",0]);\n'
-     '  const flags=[];\n'
-     '  for (const [t,op,user,ids] of events) {\n'
-     '    // BUG: 共享状态，部分写入，未处理到期\n'
-     '    for (const id of ids) if (seats[id]) seats[id][0]=user;\n'
-     '    flags.push(1);\n'
-     '  }\n'
-     '  return [flags,seats];\n'
-     '}\n'),
     public=[([3, 3, [[0, 'hold', 'a', [0, 1]], [3, 'pay', 'a', [0]]]], [[1, 0], [['', 0], ['', 0], ['', 0]]]),
      ([3, 3, [[1, 'hold', 'a', [2]], [1, 'hold', 'b', [1, 2]], [2, 'pay', 'a', [2]]]],
       [[1, 0, 1], [['', 0], ['', 0], ['a', -1]]]),
@@ -43,7 +33,6 @@ TASK = project(
      ([3, 3,
        [[0, 'hold', 'a', [0, 1]], [1, 'pay', 'a', [0]], [3, 'pay', 'a', [1]], [5, 'refund', 'a', [0, 1]]]],
       [[1, 1, 0, 0], [['a', -1], ['', 0], ['', 0]]])],
-    runtime='node',
     extra="""
     const events = Array.from({length:20000},(_,i)=>[i,'hold','a',[i]]);
     const [flags,state] = solve(20000,1,events);

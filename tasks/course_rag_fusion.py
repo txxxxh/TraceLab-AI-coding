@@ -11,12 +11,7 @@ TASK = project(
     spec=('solve(rankings,weights,k,limit)。每路按相关度提供文档 ID 字符串列表。路内重复只保留第一次，压紧名次后从 1 开始计，每路贡献 '
      'weights[i]/(k+名次)。全部累加后按 Python round(score,10) 降序，同分按先遍历路、再遍历路内时首次出现的顺序。返回前 limit 个 ID。k、limit '
      '和整数权重非负，零权重路仍参与首见和候选。总命中数最多 20 万，要求避免反复线性查找。'),
-    code=('def solve(rankings,weights,k,limit):\n'
-     '    scores={}\n'
-     '    for docs,w in zip(rankings,weights):\n'
-     '        for pos,item in enumerate(docs,1):\n'
-     '            scores[item]=scores.get(item,0)+w/(k+pos)\n'
-     '    return sorted(scores,key=lambda x:(-scores[x],x))[:limit]\n'),
+    signature='rankings,weights,k,limit',
     public=[([[['b', 'b', 'a'], ['a', 'c']], [1, 1], 1, 2], ['a', 'b']),
      ([[['z', 'a'], ['b', 'a']], [0, 0], 0, 4], ['z', 'a', 'b']), ([[], [], 0, 1], [])],
     hidden=[([[['b', 'c', 'a', 'b', 'a', 'a', 'a'], ['a', 'b', 'c', 'a'], ['c', 'c', 'd', 'b'], []], [1, 1, 1, 1], 0,
@@ -37,7 +32,6 @@ TASK = project(
      ([[['b', 'c', 'a', 'b', 'a', 'a', 'a'], ['a', 'b', 'c', 'a'], ['c', 'c', 'd', 'b'], []], [10, 1, 8, 1], 2,
        8],
       ['c', 'b', 'a', 'd'])],
-    runtime='python',
     extra="""
         ids = [str(i) for i in range(30000)]
         self.check(solve([ids+ids,ids[::-1]],[1,1],0,4),["0","29999","1","29998"])

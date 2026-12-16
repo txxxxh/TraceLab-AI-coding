@@ -354,3 +354,19 @@ def test_harness_replay_python(tmp_path, monkeypatch):
         print(result["exit_code"], result["stderr"][-300:])
     assert [r["exit_code"] for r in results] == [1, 0]
     assert runner.verification == "passed" and runner.changed_files == [path]
+
+
+def test_large_repository_search_and_offset(tmp_path):
+    tools = WorkspaceTools(tmp_path)
+    for i in range(120):
+        (tmp_path / f"module{i}.py").write_text("a=1\n")
+    source = "说明\n" * 5000 + "def downstream():\n    return 1\n"
+    (tmp_path / "zz.py").write_text(source, encoding="utf8")
+    assert "zz.py" not in tools.list_files()["files"]
+    hit, = tools.search_files("downstream")["hits"]
+    assert hit["line"] == 5001
+    assert tools.read_file(hit["path"],offset=hit["offset"])["content"].startswith("def downstream")
+    assert len(tools.search_files("module")["hits"]) == 16
+    assert tools.search_files("module",16)["next_offset"] == 32
+    with pytest.raises(ValueError):
+        tools.read_file("zz.py", offset=-1)

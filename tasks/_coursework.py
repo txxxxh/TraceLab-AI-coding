@@ -1,12 +1,13 @@
 """大作业题构造器。用固定输入输出生成独立用例，参考实现不进入题目。"""
+
 import json
 
 
-def _python_cases(cases, extra=""):
+def _python_cases(cases, extra, component):
     suite = """import copy
 import math
 import unittest
-from app.solution import solve
+from app.pipeline import solve
 
 
 class Contract(unittest.TestCase):
@@ -24,6 +25,7 @@ class Contract(unittest.TestCase):
             self.assertIs(type(actual), type(expected))
             self.assertEqual(actual, expected)
 """
+    suite = suite.replace("from app.pipeline import solve", "from app.pipeline import solve, " + component)
     for i, (args, expected) in enumerate(cases):
         suite += f"""
     def test_{i:02d}(self):
@@ -37,11 +39,14 @@ class Contract(unittest.TestCase):
     return suite
 
 
-def _node_cases(cases, extra=""):
-    suite = """import test from 'node:test';
+def _node_cases(cases, extra, imports):
+    suite = (
+        """import test from 'node:test';
 import assert from 'node:assert/strict';
-import {solve} from '../src/solution.js';
 """
+        + imports
+        + "\n"
+    )
     for i, (args, expected) in enumerate(cases):
         suite += f"""
 test('case {i}', () => {{
@@ -56,63 +61,106 @@ test('case {i}', () => {{
     return suite
 
 
-def _cpp_cases(cases, extra=""):
-    suite = """#include <iostream>
+def _cpp_cases(cases, extra, component, check):
+    suite = (
+        """#include <iostream>
 #include <vector>
 using Rows = std::vector<std::vector<int>>;
 Rows solve(const Rows& rows);
-int main() {
-    int passed = 0;
 """
+        + f"""int {component}(const std::vector<int>&);
+int main() {{
+    int passed = ({check});
+"""
+    )
+
     def literal(rows):
-        return json.dumps(rows).replace('[', '{').replace(']', '}')
+        return json.dumps(rows).replace("[", "{").replace("]", "}")
+
     for i, (args, expected) in enumerate(cases):
-        suite += f'    if (solve(Rows{literal(args[0])}) == Rows{literal(expected)}) ++passed;\n'
+        suite += f"    if (solve(Rows{literal(args[0])}) == Rows{literal(expected)}) ++passed;\n"
         suite += f'    else std::cerr << "case {i} failed\\n";\n'
-    count = len(cases) + bool(extra)
-    return suite + extra + f'    std::cout << "TRACELAB_RESULT " << passed << " {count}\\n";\n    return passed != {count};\n}}\n'
+    count = len(cases) + bool(extra) + 1
+    return (
+        suite
+        + extra
+        + f'    std::cout << "TRACELAB_RESULT " << passed << " {count}\\n";\n    return passed != {count};\n}}\n'
+    )
 
 
-def project(number, slug, title, source, role, kind, tags, spec, code, public, hidden, runtime="python", extra=""):
-    options = {"runtime": runtime}
-    extras = {}
-    if runtime == "node":
-        path, test, build = "src/solution.js", "tests/public.test.js", _node_cases
-        extras["package.json"] = '{"type":"module"}\n'
-        options.update(image="node:22-slim", test_command=["node", "--test"],
-                       hidden_test_path="tests/hidden.test.js")
-    elif runtime == "cpp":
-        path, test, build = "src/solution.cpp", "tests/public.cpp", _cpp_cases
-        def compile_test(name):
-            return ["sh", "-c", f"g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic {path} tests/{name}.cpp -o /tmp/check && /tmp/check"]
-        options.update(image="tracelab-gcc-runner:14-v1", test_command=compile_test("public"),
-                       hidden_test_command=compile_test("hidden"), hidden_test_path="tests/hidden.cpp",
-                       test_count_per_suite=len(public))
+def project(number, slug, title, source, role, kind, tags, spec, public, hidden, signature="", extra=""):
+    from ._repositories import PY, JS, native_project, node_project, python_project
+
+    if slug in PY:
+        bundle = python_project(slug, signature, public, hidden, extra, _python_cases)
+    elif slug in JS:
+        bundle = node_project(slug, public, hidden, extra, _node_cases)
     else:
-        path, test, build = "app/solution.py", "tests/test_public.py", _python_cases
-        extras["app/__init__.py"] = ""
+        bundle = native_project(slug, public, hidden, extra, _cpp_cases)
+    files, assets, editable, note, private, options, entry = bundle
+    for path in files:
+        parts = path.split("/")
+        if (
+            parts[0] == "repo"
+            and path not in editable
+            and path not in assets
+            and not {"test", "tests", "unittest", "deps"}.intersection(parts)
+            and not parts[-1].startswith("test_")
+            and ".test." not in path
+            and not path.endswith(("replay.h", "jest.config.js", "lex_sql.cpp", "yacc_sql.cpp"))
+            and path.endswith((".py", ".cpp", ".h", ".js", ".css", ".html", ".y", ".l"))
+        ):
+            editable.append(path)
     example, expected = public[0]
-    readme = f"""# {title}
+    from ._review import REVIEW
 
-项目背景来自{source}。在 `{path}` 中完成 solve，保持函数签名。现有实现可能包含错误。
+    review = REVIEW[slug]
+    description = f"{spec}\n\n{note}\n\n工程复核：{review}"
+    files[
+        "README.md"
+    ] = f"""# {title}
+
+本次接手的项目是{source}。仓库在 repo/ 下，原有应用、配置和历史测试供定位问题。先梳理调用链，再修改生产模块。禁止修改验收驱动和测试。
+
+## 业务需求
 
 {spec}
 
-## 样例
-依次传入下列参数（外层数组表示参数列表）
-{json.dumps(example, ensure_ascii=False)}
+## 模块契约与验收
 
-期望返回
-{json.dumps(expected, ensure_ascii=False)}
+{note}
 
-## 验收
-使用标准库，不改动输入。返回数组对应 Python list、JS Array 或 C++ Rows。
-浮点结果允许 1e-6 的绝对或相对误差，整数和字符串精确匹配。
-在分析记录中写明失败用例、修复依据、时间和空间复杂度，并说明如何验证边界条件。
+## 工程复核
+
+{review}
+
+在分析记录中引用实际的文件路径和函数名，说明一个跨模块回归风险，记录修复前后的运行结果。考官结合 Git 差异与原仓库复核。
+
+## 示例
+
+参数列表：{json.dumps(example,ensure_ascii=False)}
+预期输出：{json.dumps(expected,ensure_ascii=False)}
+
+不改动输入。浮点允许绝对或相对误差 1e-6。评测包含模块契约、完整回放和规模用例。
+在分析记录中说明原仓库的关键调用路径、跨模块变更、复杂度和复测证据。
 """
-    return dict(id="course-"+slug, order=200+number, title=title, role=role, type=kind,
-                level="高级", tags=[runtime, *tags], duration_minutes=120,
-                description=spec, checklist=tags,
-                starter={"README.md": readme, path: code, test: build(public), **extras},
-                editable=[path], entry={"file": path, "function": "solve"},
-                hidden_test_count=len(hidden) + bool(extra), hidden_tests=build(hidden, extra), **options)
+    return dict(
+        id="course-" + slug,
+        order=200 + number,
+        title=title,
+        role=role,
+        type=kind,
+        level="高级",
+        tags=[options["runtime"], *tags],
+        duration_minutes=180,
+        description=description,
+        checklist=tags,
+        starter=files,
+        editable=editable,
+        entry={"file": editable[0], "function": entry},
+        hidden_test_count=len(hidden) + 2,
+        hidden_tests=private,
+        repository=True,
+        assets=assets,
+        **options,
+    )

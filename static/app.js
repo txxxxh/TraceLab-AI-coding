@@ -107,6 +107,7 @@ function formatAgentStepLine(ev){
   if(ev.type==='model_action'){
     const act=d.action||'';
     const args=d.arguments||{};
+    if(act==='search_files')return {kind:'action', text:'搜索仓库 · '+args.query};
     if(act==='read_file') return {kind:'action', text:`读取 ${args.path||''}`};
     if(act==='edit_file') return {kind:'action', text:`编辑 ${args.path||''}`};
     if(act==='write_file') return {kind:'action', text:`写入 ${args.path||''}`};
@@ -188,7 +189,14 @@ function showEnded(){
 }
 const pad = window.TraceLabUtils.pad;
 function draftKey(){return window.TraceLabUtils.draftKey(session ? session.id : null);}
-function saveLocalDraft(){if(!session)return;localStorage.setItem(draftKey(),JSON.stringify({files:session.files,notes:session.notes,revision:session.revision||0,at:Date.now()}));}
+function saveLocalDraft(){
+  if(!session)return;
+  const files=Object.fromEntries(Object.entries(session.files).filter(([path,text])=>
+    isEditableFile(path)&&text!==session.task.starter?.[path]));
+  try{
+    localStorage.setItem(draftKey(),JSON.stringify({files,notes:session.notes,revision:session.revision||0,at:Date.now()}));
+  }catch{notify('本机草稿空间不足，请确认服务器保存状态');}
+}
 function clearLocalDraft(){if(session)localStorage.removeItem(draftKey());}
 function timeIsUp(){return Boolean(session&&session.status==='active'&&remainingTime()<=0);}
 function remainingTime(){return window.TraceLabUtils.remainingSeconds(session);}
@@ -267,7 +275,20 @@ function syncPaneButtons(){
   $('toggleAgent').classList.toggle('active',agentOpen);
   $('toggleAgent').setAttribute('aria-expanded',String(agentOpen));
 }
+const foldedFolders=new Set();
 function resetWorkbench(){
+  $('repoSearch').value='';
+  $('repoSearch').classList.toggle('hidden',!session.task.repository);
+  foldedFolders.clear();
+  if(session.task.repository){
+    for(const name of Object.keys(session.files)){
+      const parts=name.split('/');
+      for(let i=2;i<parts.length;i++){
+        const dir=parts.slice(0,i).join('/');
+        if(!currentFile.startsWith(dir+'/'))foldedFolders.add(dir);
+      }
+    }
+  }
   $('ideShell').classList.remove('explorer-collapsed','agent-open','agent-collapsed');
   selectedFolder=sourceRoot();
   terminalCwd='';terminalHistory=[];terminalHistoryIndex=0;terminalBusy=false;
@@ -289,12 +310,14 @@ function renderTask(){
 }
 function renderFileTree(){
   if(!session)return;
-  const files=session.files||{};
+  const query=$('repoSearch').value.trim().toLowerCase();
+  const files=query?Object.fromEntries(Object.entries(session.files).filter(([path,text])=>
+    path.toLowerCase().includes(query)||text.toLowerCase().includes(query))):session.files;
   const tree=$('fileTree');
   $('workspaceFileCount').textContent=String(Object.keys(files).length);
   $('workspaceHint').textContent=`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
   const root={folders:new Map(),files:[]};
-  const folderPaths=new Set(session.directories||[]);
+  const folderPaths=new Set(query?[]:(session.directories||[]));
   Object.keys(files).forEach(path=>{
     const parts=path.split('/');
     for(let i=1;i<parts.length;i++)folderPaths.add(parts.slice(0,i).join('/'));
@@ -315,11 +338,29 @@ function renderFileTree(){
   const fileEntry=path=>{const name=path.split('/').at(-1);const icon=fileAppearance(path);const active=path===currentFile?' active':'';const depth=path.split('/').length-1;const diffInfo=aiFileDiffs.get(path);const badge=diffInfo?`<span class="file-diff-dot">+${diffInfo.added}/-${diffInfo.removed}</span>`:'';return `<button class="file-entry${active}" style="padding-left:${22+depth*12}px" data-file="${escapeHTML(path)}"><span class="file-icon ${icon.kind}">${icon.label}</span>${escapeHTML(name)}${badge}</button>`;};
   const folderEntry=node=>`<div class="tree-node"><button class="tree-folder${node.path===selectedFolder?' selected':''}" style="padding-left:${12+(node.path.split('/').length-1)*12}px" data-folder="${escapeHTML(node.path)}"><span class="folder-caret">▾</span><span>${escapeHTML(node.path.split('/').at(-1))}</span></button><div class="tree-children">${[...node.folders.values()].map(folderEntry).join('')}${node.files.map(fileEntry).join('')}</div></div>`;
   tree.innerHTML=`${root.files.map(fileEntry).join('')}${[...root.folders.values()].map(folderEntry).join('')}`;
-  tree.querySelectorAll('.file-entry').forEach(el=>el.addEventListener('click',()=>changeFile(el.dataset.file)));
+  tree.querySelectorAll('.file-entry').forEach(el=>{
+    el.title=el.dataset.file;
+    el.addEventListener('click',()=>{
+      if(query){
+        $('repoSearch').value='';
+        for(const dir of foldedFolders)if(el.dataset.file.startsWith(dir+'/'))foldedFolders.delete(dir);
+        renderFileTree();
+      }
+      changeFile(el.dataset.file);
+      tree.querySelector('.active')?.scrollIntoView({block:'nearest'});
+    });
+  });
+  if(!query)tree.querySelectorAll('.tree-folder').forEach(button=>{
+    if(foldedFolders.has(button.dataset.folder)){
+      button.nextElementSibling.classList.add('collapsed');
+      button.querySelector('.folder-caret').textContent='▸';
+    }
+  });
   tree.querySelectorAll('.tree-folder').forEach(button=>button.addEventListener('click',()=>{
     selectedFolder=button.dataset.folder;
     tree.querySelectorAll('.tree-folder').forEach(folder=>folder.classList.toggle('selected',folder===button));
     const children=button.nextElementSibling;const collapsed=children.classList.toggle('collapsed');
+    if(collapsed)foldedFolders.add(selectedFolder);else foldedFolders.delete(selectedFolder);
     button.querySelector('.folder-caret').textContent=collapsed?'▸':'▾';
   }));
   $('newFolderBtn').disabled=session.status!=='active';
@@ -335,6 +376,9 @@ function isEditableFile(path){
 }
 function renderFile() {
   if(!session)return;
+  const resource = session.task.assets?.[currentFile];
+  $('assetLink').classList.toggle('hidden',!resource);
+  if(resource)$('assetLink').href=API+'/sessions/'+session.id+'/asset?path='+encodeURIComponent(currentFile);
   const editable = isEditableFile(currentFile);
   $('codeEditor').value=session.files[currentFile] || '';
   $('codeEditor').readOnly=agentStreaming||!editable;
@@ -401,7 +445,7 @@ function showNewItem(kind){
   if(!session||session.status!=='active')return;
   const root=sourceRoot();
   const parent=selectedFolder===root||selectedFolder?.startsWith(`${root}/`) ? selectedFolder : root;
-  const extension=session.task.runtime==='node'?'.js':'.py';
+  const extension=({node:'.js',cpp:'.cpp',c:'.c'})[session.task.runtime]||'.py';
   const name=kind==='file'?`new_file${extension}`:'new_folder';
   $('newItemRow').dataset.kind=kind;
   $('newItemIcon').textContent=kind==='file'?'＋':'▱';
@@ -649,7 +693,7 @@ async function sendPrompt(){
   try{
     await flushAll();
     Object.assign(turnBaseline, session.files||{});
-    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent},{
+    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent,max_steps:session.task.repository?24:12},{
       onStart:(data)=>{
         streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'qwen-flash'}`;
         activeAgentRunId=data.run_id||null;
@@ -743,6 +787,7 @@ async function submit(){
   catch(e){notify('提交失败：'+e.message);updateHeader();}
 }
 function setup(){
+  $('repoSearch').addEventListener('input',renderFileTree);
   document.querySelectorAll('.file-entry').forEach(x=>x.addEventListener('click',()=>changeFile(x.dataset.file)));
   $('codeEditor').addEventListener('input',()=>{countLines();scheduleCodeSave();});
   $('toggleDiffViewBtn').addEventListener('click',()=>{
