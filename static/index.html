@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#181818" />
   <title>TraceLab · 编程考试</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261210-1" />
+  <link rel="stylesheet" href="/static/style.css?v=20261216-2" />
   <link rel="stylesheet" href="/static/candidate-completion.css?v=20261104-3" />
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
@@ -21,6 +21,10 @@
         <div class="logged-person"><span id="accountAvatar">候</span><div><small>当前考生</small><strong id="accountName">—</strong><em id="accountUsername">—</em></div></div>
         <label class="candidate-label" for="examCode">考试码</label><input class="candidate-input exam-code-input" id="examCode" maxlength="12" placeholder="例如 A1B2C3" autocomplete="one-time-code" />
         <button class="start-btn" id="startSession">开始考试</button><p class="entry-help">进入后立即开始计时；左侧资源管理器可查看题目文件，并在源码目录中新建文件或文件夹。</p>
+        <div class="practice-entry">
+          <div><strong>第一次使用考试 IDE？</strong><p>无需考试码。随机练习一道初级题，熟悉编辑、测试和交卷，不占正式考试次数。</p></div>
+          <button type="button" id="startMock">模拟考试</button>
+        </div>
       </div>
       <div class="entry-card ended-card hidden" id="examEnded">
         <div class="ended-icon">✓</div>
@@ -83,11 +87,17 @@
     <div class="statusbar workbench-statusbar"><span id="workspaceStatus">EXAM WORKSPACE</span><span id="editorFoot">UTF-8 · 自动保存</span><span id="modeIndicator">AI</span></div>
   </div>
 
-  <div class="dialog-overlay hidden" id="taskOverlay"><div class="task-dialog"><div><span id="taskRole">—</span><button id="closeTask">关闭</button></div><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><div id="taskRequirements" class="task-requirements"></div></div></div>
+  <div class="dialog-overlay hidden" id="taskOverlay"><div class="task-dialog"><div><span id="taskRole">—</span><button id="closeTask">关闭</button></div><section id="mockGuide" class="hidden">
+          <strong>模拟考试 · 操作指南</strong>
+          <ol><li>阅读下方要求，在左侧文件树中打开源码。</li>
+          <li>修改代码，等待自动保存。可以向 AI 提问。</li>
+          <li>点击“运行测试”，在“分析记录”中写下结果。</li>
+          <li>点击右上角“提交模拟考试”，完成后可返回入口再练一次。</li></ol>
+        </section><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><div id="taskRequirements" class="task-requirements"></div></div></div>
   <div class="dialog-overlay hidden" id="confirmOverlay"><div class="confirm-dialog"><h3 id="confirmTitle">确认提交考试？</h3><p id="confirmMessage">提交后不可继续修改代码。</p><div><button class="secondary-btn" id="cancelConfirm">取消</button><button class="primary-btn" id="acceptConfirm">确认</button></div></div></div>
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><div class="history-actions" style="display:flex;gap:8px;align-items:center;"><button id="restoreVersionBtn" class="primary-btn" type="button">恢复此版本</button><button id="closeVersions" type="button">关闭</button></div></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-1"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-2"></script>
 </body>
 </html>

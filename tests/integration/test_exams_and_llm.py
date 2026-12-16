@@ -14,7 +14,7 @@ def test_examiner_creates_configured_exam_and_candidates_join(candidate_client, 
     examiner = examiner_client["client"]
     display_name = candidate_client["account"]["display_name"]
     created = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix", "duration_minutes": 45, "ai_limit": 0, "max_attempts": 2,
+        "task_id": "backend-config-parse", "duration_minutes": 45, "ai_limit": 0, "max_attempts": 2,
     })
     assert created.status_code == 200
     exam = created.json()
@@ -56,7 +56,7 @@ def test_p0_attempt_limit_assignment_controls_and_server_auto_submit(candidate_c
     client = candidate_client["client"]
     examiner = examiner_client["client"]
     assigned = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix", "candidate_user_ids": [client.get('/api/auth/me').json()['id']],
+        "task_id": "backend-config-parse", "candidate_user_ids": [client.get('/api/auth/me').json()['id']],
         "duration_minutes": 30, "max_attempts": 1,
     }).json()
     joined = client.post("/api/exams/join", json={"exam_code": assigned["exam_code"]})
@@ -143,7 +143,7 @@ def test_unconfigured_connection_check_is_explicit(monkeypatch, candidate_client
 def test_tasks_endpoint_returns_multiple_and_no_hidden_tests(candidate_client):
     client = candidate_client["client"]
     tasks = client.get("/api/tasks").json()
-    assert len(tasks) >= 19
+    assert len(tasks) >= 11 and all(t["level"] != "初级" for t in tasks)
     assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
     for t in tasks:
         assert "hidden_tests" not in t
@@ -179,7 +179,7 @@ def test_examiner_can_version_and_archive_question_bank_tasks(candidate_client, 
 
     source = next(
         task for task in examiner.get("/api/admin/tasks").json()
-        if task["id"] == "backend-decimal-fix"
+        if task["id"] == "backend-config-parse"
     )
     definition = {key: value for key, value in source.items() if key != "active"}
     definition["id"] = f"test-versioned-task-{uuid.uuid4().hex[:8]}"
@@ -241,7 +241,7 @@ def test_recommendation_strictly_filters_each_role(examiner_client):
 def test_frontend_tasks_declare_node_isolation_runtime(candidate_client, isolated_app):
     client = candidate_client["client"]
     tasks = client.get("/api/tasks", params={"role": "前端工程师"}).json()
-    assert len(tasks) == 4
+    assert len(tasks) == 2
     assert all(t["runtime"] == "node" for t in tasks)
     assert all(t["image"] == "node:22-slim" for t in tasks)
     assert isolated_app.structural_check("export function todoReducer() {}", "todoReducer", "node")["status"] == "structural"
@@ -258,7 +258,7 @@ def test_python_runner_preinstalls_numpy(isolated_app):
 
 def test_c_and_cpp_tasks_use_isolated_gcc_runner(candidate_client, isolated_app):
     client = candidate_client["client"]
-    tasks = {task["id"]: task for task in client.get("/api/tasks").json()}
+    tasks = {t["id"]: isolated_app.public_task(t) for t in isolated_app.task_catalog(mock=True)}
     c_task = tasks["backend-c-sum"]
     cpp_task = tasks["backend-cpp-unique"]
     assert c_task["runtime"] == "c" and c_task["entry"]["file"].endswith(".c")
@@ -296,18 +296,18 @@ def test_exam_window_validation_assignment_and_control_actions(
 
     # 结束时间早于开始时间 & 无效考生 ID
     assert examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix",
+        "task_id": "backend-config-parse",
         "valid_from": "2030-05-02T00:00:00+00:00",
         "valid_until": "2030-05-01T00:00:00+00:00",
     }).status_code == 422
     assert examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix",
+        "task_id": "backend-config-parse",
         "candidate_user_ids": ["nonexistent-user-id"],
     }).status_code == 422
 
     # 未开始窗口 -> 403
     future_exam = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix",
+        "task_id": "backend-config-parse",
         "valid_from": "2099-01-01T00:00:00+00:00",
     }).json()
     assert client.get(f"/api/exams/{future_exam['exam_code']}/preview").status_code == 403
@@ -315,14 +315,14 @@ def test_exam_window_validation_assignment_and_control_actions(
 
     # 已过期窗口 -> 410
     expired_exam = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix",
+        "task_id": "backend-config-parse",
         "valid_until": "2020-01-01T00:00:00+00:00",
     }).json()
     assert client.get(f"/api/exams/{expired_exam['exam_code']}/preview").status_code == 410
     assert client.post("/api/exams/join", json={"exam_code": expired_exam["exam_code"]}).status_code == 410
 
     # 撤销考试码 -> 410
-    revokable = examiner.post("/api/exams", json={"task_id": "backend-decimal-fix"}).json()
+    revokable = examiner.post("/api/exams", json={"task_id": "backend-config-parse"}).json()
     assert examiner.post(f"/api/exams/{revokable['id']}/control", json={"action": "revoke"}).status_code == 200
     assert client.get(f"/api/exams/{revokable['exam_code']}/preview").status_code == 410
     assert client.post("/api/exams/join", json={"exam_code": revokable["exam_code"]}).status_code == 410
@@ -330,7 +330,7 @@ def test_exam_window_validation_assignment_and_control_actions(
     # 指定考生隔离 + 延时 + 强制交卷 + 未提交不可评分
     me_id = client.get("/api/auth/me").json()["id"]
     assigned = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix", "candidate_user_ids": [me_id], "duration_minutes": 30,
+        "task_id": "backend-config-parse", "candidate_user_ids": [me_id], "duration_minutes": 30,
     }).json()
     assert other.get(f"/api/exams/{assigned['exam_code']}/preview").status_code == 403
     assert other.post("/api/exams/join", json={"exam_code": assigned["exam_code"]}).status_code == 403

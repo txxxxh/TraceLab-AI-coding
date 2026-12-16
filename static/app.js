@@ -177,6 +177,11 @@ async function api(path, options={}) {
 function notify(text) { clearTimeout(toastTimer); $('toast').textContent=text; $('toast').classList.add('show'); toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3500); }
 function displayOverlay(show) { $('welcomeOverlay').classList.toggle('hidden',!show); $('ideShell').classList.toggle('hidden',show); }
 function showEnded(){
+  $('taskOverlay').classList.add('hidden');
+  document.querySelector('#examEnded h1').textContent=session?.is_mock?'模拟考试已完成':'考试已结束';
+  document.querySelector('#examEnded .entry-copy').textContent=session?.is_mock
+    ?'本次练习不计入正式成绩。返回入口后，可以再次随机抽题或输入考试码参加正式考试。'
+    :'你的答案已经提交，考试记录已同步给考官。';
   $('joinCard').classList.add('hidden');$('examEnded').classList.remove('hidden');
   $('endedName').textContent=session?.candidate_name||'候选人';$('endedTask').textContent=session?.task?.title||'编程考试';displayOverlay(true);
 }
@@ -270,7 +275,9 @@ function resetWorkbench(){
 }
 function renderTask(){
   if(!session||!session.task)return;
-  $('taskTitle').textContent=session.task.title;
+  $('taskTitle').textContent=(session.is_mock?'【模拟考试】':'')+session.task.title;
+  $('mockGuide').classList.toggle('hidden',!session.is_mock);
+  $('submitBtn').textContent=session.is_mock?'提交模拟考试':'提交考试';
   $('taskDesc').textContent=session.task.description;
   $('taskRequirements').innerHTML='<span>考核重点</span>'+(session.task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('');
   $('taskBriefTitle').textContent=session.task.title;
@@ -363,12 +370,13 @@ function drawChat(){
   $('agentChat').scrollTop=$('agentChat').scrollHeight;
 }
 async function refresh(){ if(!session)return;session=await api('/sessions/'+session.id);updateHeader();updateMiniTest(); }
-async function enterExam(){
+async function enterExam(mock=false){
+  if($('startSession').disabled)return;
   const examCode=$('examCode').value.trim().toUpperCase();
-  if(!examCode){notify('请填写考官提供的考试码');$('examCode').focus();return;}
-  $('startSession').disabled=true;
+  if(!mock&&!examCode){notify('请填写考官提供的考试码');$('examCode').focus();return;}
+  $('startMock').disabled=$('startSession').disabled=true;
   try{
-    session=await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode})});
+    session=mock?await api('/mock-exams',{method:'POST'}):await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode})});
     localStorage.setItem('tracelabSession',session.id);
     currentFile=session.task.editable[0];lastSavedNotes=session.notes;
     aiFileDiffs.clear();
@@ -376,8 +384,9 @@ async function enterExam(){
     displayOverlay(false);renderTask();renderFileTree();renderFile();
     $('analysisNotes').value=session.notes;$('noteCount').textContent=`${session.notes.length} 字`;
     updateMiniTest();drawChat();updateHeader();
-    notify('考试已开始');
-  }catch(e){notify(e.message);}finally{$('startSession').disabled=false;}
+    if(session.is_mock)$('taskOverlay').classList.remove('hidden');
+    else notify('考试已开始');
+  }catch(e){notify(e.message);}finally{$('startMock').disabled=$('startSession').disabled=false;}
 }
 
 function hideNewItem(){
@@ -709,7 +718,7 @@ function confirmDialog(title,msg,action){
 async function submit(){
   if(!session||session.status!=='active')return;
   $('submitBtn').disabled=true;
-  try{await flushAll();session=await api(`/sessions/${session.id}/submit`,{method:'POST'});clearLocalDraft();updateHeader();drawChat();showEnded();notify('考试已提交');}
+  try{await flushAll();session=await api(`/sessions/${session.id}/submit`,{method:'POST'});clearLocalDraft();updateHeader();drawChat();showEnded();notify(session.is_mock?'模拟考试已提交':'考试已提交');}
   catch(e){notify('提交失败：'+e.message);updateHeader();}
 }
 function setup(){
@@ -783,7 +792,8 @@ function setup(){
     finally{button.disabled=session?.agent_mode!=='live';}
   });
   document.querySelectorAll('.prompt-suggestions button').forEach(x=>x.addEventListener('click',()=>{$('agentPrompt').value=x.dataset.prompt;$('agentPrompt').focus();}));
-  $('startSession').addEventListener('click',enterExam);
+  $('startSession').addEventListener('click',()=>enterExam());
+  $('startMock').addEventListener('click',()=>enterExam(true));
   $('newFolderBtn').addEventListener('click',()=>showNewItem('folder'));
   $('newFileBtn').addEventListener('click',()=>showNewItem('file'));
   $('cancelNewItem').addEventListener('click',hideNewItem);
@@ -809,8 +819,12 @@ function setup(){
   $('logoutBtn').addEventListener('click',async()=>{await api('/auth/logout',{method:'POST'});localStorage.removeItem('tracelabSession');location.href='/login';});
   $('showHistory').addEventListener('click',showHistory);
   $('closeHistory').addEventListener('click',()=>$('historyOverlay').classList.add('hidden'));
-  $('submitBtn').addEventListener('click',()=>confirmDialog('确认提交考试？','提交后不能再修改代码或分析笔记。规则评分会保留待人工复核的项目。',submit));
-  $('newSession').addEventListener('click',()=>confirmDialog('退出当前考试？','考试记录仍会保留在考官端。',()=>{localStorage.removeItem('tracelabSession');session=null;$('joinCard').classList.remove('hidden');displayOverlay(true);}));
+  $('submitBtn').addEventListener('click',()=>session?.is_mock
+    ?confirmDialog('提交模拟考试？','本次练习将结束，不计入正式成绩。',submit)
+    :confirmDialog('确认提交考试？','提交后不能再修改代码或分析笔记。规则评分会保留待人工复核的项目。',submit));
+  $('newSession').addEventListener('click',()=>session?.is_mock
+    ?confirmDialog('结束这次模拟考试？','将提交本次练习，返回入口后可重新抽题。',submit)
+    :confirmDialog('退出当前考试？','考试记录仍会保留在考官端。',()=>{localStorage.removeItem('tracelabSession');session=null;$('joinCard').classList.remove('hidden');displayOverlay(true);}));
   $('cancelConfirm').addEventListener('click',()=>$('confirmOverlay').classList.add('hidden'));
   $('acceptConfirm').addEventListener('click',()=>{$('confirmOverlay').classList.add('hidden');const fn=submitConfirmAction;submitConfirmAction=null;if(fn)fn();});
   setInterval(clock,1000);

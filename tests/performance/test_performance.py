@@ -85,7 +85,7 @@ def test_concurrent_candidate_exam_joins_and_saves(isolated_app, examiner_client
     """Multiple candidates joining the same exam and saving code concurrently must succeed cleanly."""
     examiner = examiner_client["client"]
     exam = examiner.post("/api/exams", json={
-        "task_id": "backend-decimal-fix",
+        "task_id": "backend-config-parse",
         "duration_minutes": 45,
         "max_attempts": 1,
     }).json()

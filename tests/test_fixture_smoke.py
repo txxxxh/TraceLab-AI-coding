@@ -32,5 +32,5 @@ def test_examiner_registration_and_csrf_fixture(examiner_client):
     client = examiner_client["client"]
     assert client.get("/api/auth/me").json()["role"] == "examiner"
     assert examiner_client["csrf"] == client.cookies.get("tracelab_csrf")
-    response = client.post("/api/exams", json={"task_id": "backend-decimal-fix"})
+    response = client.post("/api/exams", json={"task_id": "backend-config-parse"})
     assert response.status_code == 200

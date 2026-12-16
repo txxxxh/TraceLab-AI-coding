@@ -181,7 +181,7 @@ def test_agent_stream_enforces_ai_limit_active_state_and_role(candidate_client, 
     client = candidate_client["client"]
     examiner_client = examiner_client["client"]
     exam = examiner_client.post("/api/exams", json={
-        "task_id": "backend-decimal-fix", "duration_minutes": 30, "ai_limit": 0, "max_attempts": 1,
+        "task_id": "backend-config-parse", "duration_minutes": 30, "ai_limit": 0, "max_attempts": 1,
     }).json()
     sid = client.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()["id"]
     assert client.post(f"/api/sessions/{sid}/agent/stream", json={"prompt": "提示"}).status_code == 429
