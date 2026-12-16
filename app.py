@@ -266,10 +266,20 @@ class PostgresConnection:
         self.connection.close()
 
 
+class SQLiteConnection(sqlite3.Connection):
+    """Commit or roll back the transaction, then release the connection."""
+
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def db():
     if USING_POSTGRES:
         return PostgresConnection()
-    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn = sqlite3.connect(DB_PATH, timeout=20, factory=SQLiteConnection)
     conn.row_factory = sqlite3.Row
     return conn
 
