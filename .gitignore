@@ -1,11 +1,16 @@
 .venv/
 __pycache__/
 .pytest_cache/
+.pytest_tmp/
+.pytest_tmp_runner/
+.pytest_tmp_runner*/
+.coverage
 .env
 .DS_Store
 *.pyc
 data/
-docs/
+reports/
+docs/superpowers/
 需求规格说明书模版.doc
 ~$规格说明书模版.doc
 AI coding平台 软件工程中期答辩(1).pptx

@@ -1,0 +1,96 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+stages:
+  - test
+
+backend-test:
+  stage: test
+  image: python:3.12
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  cache:
+    key:
+      files:
+        - requirements.txt
+        - requirements-dev.txt
+    paths:
+      - .cache/pip
+  before_script:
+    - python --version
+    - python -m pip install -r requirements-dev.txt
+  script:
+    - python -m compileall -q app.py tasks tests
+    - mkdir -p reports
+    - >-
+      python -m pytest -q
+      -m "not real_service and not performance"
+      --junitxml=reports/junit.xml
+      --html=reports/pytest-report.html
+      --self-contained-html
+      --cov=app
+      --cov=tasks
+      --cov-report=term-missing
+      --cov-report=xml:reports/coverage.xml
+      --cov-report=html:reports/coverage
+      --cov-fail-under=80
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - reports/
+    reports:
+      junit: reports/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: reports/coverage.xml
+
+performance-test:
+  stage: test
+  image: python:3.12
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  cache:
+    key:
+      files:
+        - requirements.txt
+        - requirements-dev.txt
+    paths:
+      - .cache/pip
+  before_script:
+    - python --version
+    - python -m pip install -r requirements-dev.txt
+  script:
+    - mkdir -p reports
+    - >-
+      python -m pytest -q tests/performance
+      -m "not real_service"
+      --junitxml=reports/junit-performance.xml
+      --html=reports/pytest-performance-report.html
+      --self-contained-html
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - reports/
+    reports:
+      junit: reports/junit-performance.xml
+
+frontend-test:
+  stage: test
+  image: node:22
+  script:
+    - node --version
+    - mkdir -p reports
+    - npm test > reports/frontend-tap.txt
+    - npm run test:coverage
+  after_script:
+    - if [ -f reports/frontend-tap.txt ]; then cat reports/frontend-tap.txt; fi
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - reports/frontend-tap.txt

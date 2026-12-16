@@ -1380,8 +1380,9 @@ def code_version(sid: str, commit_id: str, path: str, request: Request):
     root = repo_path(sid)
     if not (root / ".git").exists():
         raise HTTPException(404, "该考试没有代码版本记录")
-    result = git_run(sid, "show", f"{commit_id}:{path}", check=False)
-    if not result:
+    try:
+        result = git_run(sid, "show", f"{commit_id}:{path}")
+    except RuntimeError:
         raise HTTPException(404, "代码版本不存在")
     return {"commit": commit_id, "path": path, "content": result}
 
@@ -1399,8 +1400,9 @@ def restore_version(sid: str, commit_id: str, data: RestoreVersion, request: Req
     root = repo_path(sid)
     if not (root / ".git").exists():
         raise HTTPException(404, "该考试没有代码版本记录")
-    restored = git_run(sid, "show", f"{commit_id}:{data.path}", check=False)
-    if not restored:
+    try:
+        restored = git_run(sid, "show", f"{commit_id}:{data.path}")
+    except RuntimeError:
         raise HTTPException(404, "该版本不包含此文件")
     old = files[data.path]
     if restored == old:

@@ -163,8 +163,8 @@ function renderSavedStepsHtml(detail){
 }
 let selectedVersionCommit = null;
 
-function escapeHTML(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function csrfToken(){return decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('tracelab_csrf='))?.split('=').slice(1).join('=')||'');}
+const escapeHTML = window.TraceLabUtils.escapeHTML;
+function csrfToken(){return window.TraceLabUtils.parseCsrfToken(document.cookie);}
 async function api(path, options={}) {
   const resp = await fetch(API+path, {...options, headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),...(options.headers||{})}});
   let body;
@@ -180,12 +180,12 @@ function showEnded(){
   $('joinCard').classList.add('hidden');$('examEnded').classList.remove('hidden');
   $('endedName').textContent=session?.candidate_name||'候选人';$('endedTask').textContent=session?.task?.title||'编程考试';displayOverlay(true);
 }
-function pad(n) { return String(Math.max(0,n)).padStart(2,'0'); }
-function draftKey(){return session?`tracelabDraft:${session.id}`:null;}
+const pad = window.TraceLabUtils.pad;
+function draftKey(){return window.TraceLabUtils.draftKey(session ? session.id : null);}
 function saveLocalDraft(){if(!session)return;localStorage.setItem(draftKey(),JSON.stringify({files:session.files,notes:session.notes,revision:session.revision||0,at:Date.now()}));}
 function clearLocalDraft(){if(session)localStorage.removeItem(draftKey());}
 function timeIsUp(){return Boolean(session&&session.status==='active'&&remainingTime()<=0);}
-function remainingTime(){if(!session)return 0;if(session.status==='paused')return session.remaining_seconds||0;return Math.max(0,Math.floor((new Date(session.deadline_at).getTime()-Date.now())/1000));}
+function remainingTime(){return window.TraceLabUtils.remainingSeconds(session);}
 function clock() {
   if (!session) return;
   if (session.status === 'submitted') {
@@ -507,16 +507,9 @@ async function monitorTestQueue(button,token){
     try{
       const state=await api(`/sessions/${session.id}/test-queue`);
       if(token!==testQueueMonitorToken)return;
-      if(state.state==='queued'){
-        const ahead=Math.max(0,state.position-1);
-        button.textContent=ahead?`排队中 · 前面 ${ahead} 人`:'排队中 · 即将执行';
-        $('testMiniState').textContent=`测试排队中 · ${state.active}/${state.max_concurrent} 个容器运行中`;
-      }else if(state.state==='running'){
-        button.textContent=`正在执行 · ${state.active}/${state.max_concurrent}`;
-        $('testMiniState').textContent='Docker 隔离测试执行中';
-      }else{
-        button.textContent='正在进入测试队列...';
-      }
+      const display=window.TraceLabQueue.queueDisplay(state);
+      button.textContent=display.buttonText;
+      if(display.miniText)$('testMiniState').textContent=display.miniText;
     }catch(e){/* 主测试请求会显示最终错误。 */}
     await delay(400);
   }
