@@ -10,16 +10,7 @@ TASK = project(
     tags=['周期窗', '尾帧补零', '基二FFT'],
     spec=('solve(signal,n,hop)。从 0 开始每 hop 个采样点取一帧，只要起点小于信号长度就保留，右侧补零至 n。乘周期 Hann 窗 0.5−0.5cos(2πi/n)，做未归一化负指数 '
      'DFT。按帧输出 k=0 至 n/2 的 ln(1+|X[k]|²/n)，不做单边加倍。空信号返回 []。n 是 2 至 4096 的二次幂，1≤hop≤n。每帧要求 O(n log n)，不得使用第三方包。'),
-    code=('import cmath\n'
-     'import math\n'
-     '\n'
-     'def fft(frame):\n'
-     '    # TODO: 当前逐频点求和开销过高\n'
-     '    n = len(frame)\n'
-     '    return [sum(x*cmath.exp(-2j*math.pi*k*j/n) for j,x in enumerate(frame)) for k in range(n)]\n'
-     '\n'
-     'def solve(signal, n, hop):\n'
-     '    return [fft(signal[i:i+n]) for i in range(0,len(signal)-n+1,hop)]\n'),
+    signature='signal, n, hop',
     public=[([[1, 2, 3, 4], 4, 4], [[2.302585092994046, 1.2527629684953683, 5.30532060329679e-32]]), ([[], 4, 2], []),
      ([[2], 2, 1], [[0.0, 0.0]])],
     hidden=[([[-2, 3, -1, -2, -3, 3, -2], 4, 2],
@@ -58,7 +49,6 @@ TASK = project(
         0.07807382879598856, 0.06297581308781187, 0.17394836418515686, 0.1541642789844924, 0.05882754196198634,
         0.06109682143556046, 0.09680822825285024],
        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])],
-    runtime='python',
     extra="""
         n = 4096
         x = [0.] * n

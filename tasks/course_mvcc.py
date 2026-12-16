@@ -11,16 +11,6 @@ TASK = project(
     spec=('solve(events)。每条 [操作,事务号,键,值]，未用字段填零，键和值均非负。B 开始并固定快照，G 读，W 写，D 删，C 提交，A '
      '回滚。历史合法，事务可交错。读优先本事务最新写或删除，否则取开始前最近提交的版本；不存在为 -1。提交时若写集任一键自开始以来已被其他事务提交（包括删除）则整个事务失败。只按顺序输出每次 G 的值和每次 C '
      '的成功标志 1/0。允许写偏斜，禁止复制整库快照。20 万事件，单次历史查找要求 O(log n) 或更优。'),
-    code=('def solve(events):\n'
-     '    data, pending, out = {}, {}, []\n'
-     '    for op,tx,key,value in events:\n'
-     '        if op=="B": pending[tx]={}\n'
-     '        elif op=="W": pending[tx][key]=value\n'
-     '        elif op=="G": out.append(data.get(key,-1))\n'
-     '        elif op=="C":\n'
-     '            data.update(pending.pop(tx))\n'
-     '            out.append(1)\n'
-     '    return out\n'),
     public=[([[['B', 1, 0, 0], ['W', 1, 1, 2], ['G', 1, 1, 0], ['C', 1, 0, 0]]], [2, 1]),
      ([[['B', 1, 0, 0], ['B', 2, 0, 0], ['W', 2, 1, 2], ['C', 2, 0, 0], ['G', 1, 1, 0], ['C', 1, 0, 0]]],
       [1, -1, 1]),
@@ -42,11 +32,4 @@ TASK = project(
      ([[['B', 1, 0, 0], ['W', 1, 0, 0], ['C', 1, 0, 0], ['B', 2, 0, 0], ['G', 2, 0, 0], ['D', 2, 0, 0],
         ['G', 2, 0, 0], ['C', 2, 0, 0]]],
       [1, 0, -1, 1])],
-    runtime='python',
-    extra="""
-        events = [["B",0,0,0]]
-        for i in range(1,12001):
-            events.extend([["B",i,0,0],["W",i,0,i],["C",i,0,0],["G",0,0,0]])
-        self.assertEqual(solve(events),[1,-1]*12000)
-""",
 )

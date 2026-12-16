@@ -233,6 +233,9 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+LEGACY_COURSE = json.loads((ROOT / "courseware/legacy.json").read_text(encoding="utf8"))
+
+
 def seed_task_bank(conn):
     for task in TASKS:
         task_id = task["id"]
@@ -253,6 +256,22 @@ def seed_task_bank(conn):
             (task_id,version,definition,created_at,created_by_user_id) VALUES(?,1,?,?,NULL)
             ON CONFLICT(task_id,version) DO NOTHING""",
             (task_id, json.dumps(task, ensure_ascii=False), timestamp))
+        if task_id in LEGACY_COURSE and task.get("repository"):
+            previous = conn.execute("""SELECT v.definition FROM question_task_versions v
+                JOIN question_tasks t ON t.task_id=v.task_id AND t.current_version=v.version
+                WHERE v.task_id=? AND v.version=1 AND v.created_by_user_id IS NULL""", (task_id,))
+            row = previous.fetchone() if previous is not None else None
+            if row:
+                canonical = json.dumps(json.loads(row["definition"]), ensure_ascii=False, sort_keys=True)
+                if hashlib.sha256(canonical.encode()).hexdigest() == LEGACY_COURSE[task_id]:
+                    definition = json.dumps(task, ensure_ascii=False)
+                    conn.execute("""INSERT INTO question_task_versions
+                        (task_id,version,definition,created_at,created_by_user_id) VALUES(?,2,?,?,NULL)
+                        ON CONFLICT(task_id,version) DO NOTHING""", (task_id,definition,timestamp))
+                    conn.execute("""UPDATE question_tasks SET current_version=2,updated_at=?
+                        WHERE task_id=? AND current_version=1 AND EXISTS
+                        (SELECT 1 FROM question_task_versions WHERE task_id=? AND version=2 AND definition=?)""",
+                        (timestamp,task_id,task_id,definition))
 
 
 class PostgresConnection:
@@ -436,7 +455,7 @@ TASK_FIELDS = {
     "id", "order", "role", "title", "level", "type", "tags", "duration_minutes",
     "description", "checklist", "starter", "editable", "hidden_tests", "entry",
     "runtime", "image", "hidden_test_path", "test_command", "hidden_test_command",
-    "test_count_per_suite", "hidden_test_count",
+    "test_count_per_suite", "hidden_test_count", "repository", "assets",
 }
 
 
@@ -519,13 +538,21 @@ def validate_task_definition(data, expected_id=None):
 
     if any(not valid_path(path) or not isinstance(content, str) for path, content in starter.items()):
         raise HTTPException(422, "starter 的文件路径或内容无效")
-    if sum(len(content) for content in starter.values()) > 500_000:
-        raise HTTPException(422, "题目初始文件总长度不能超过 500 KB")
+    if sum(len(content.encode()) for content in starter.values()) > 3_000_000:
+        raise HTTPException(422, "题目初始文件总长度不能超过 3 MB")
+    if task.get("assets"):
+        original = next((t for t in TASKS if t["id"] == task_id), {})
+        if original.get("assets") != task["assets"] or not set(task["assets"]) <= starter.keys():
+            raise HTTPException(422, "资源清单必须来自同一工程题")
+    if task.get("repository") and not isinstance(task["repository"],bool):
+        raise HTTPException(422, "工程标记无效")
     editable = task.get("editable")
     if (not isinstance(editable, list) or not editable
             or any(not isinstance(path, str) or path not in starter for path in editable)
             or len(set(editable)) != len(editable)):
         raise HTTPException(422, "editable 必须是 starter 中不重复的文件路径")
+    if task.get("repository") and any(not f.startswith("repo/") or f in task.get("assets",{}) for f in editable):
+        raise HTTPException(422, "工程题只能编辑 repo 下的非资源文件")
     entry = task.get("entry")
     if (not isinstance(entry, dict) or entry.get("file") not in editable
             or not isinstance(entry.get("function"), str)
@@ -560,6 +587,8 @@ def validate_task_definition(data, expected_id=None):
     else:
         default_command = (["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
                            if runtime == "python" else ["node", "--test"])
+        if runtime == "node" and task.get("repository"):
+            default_command = ["node","--test","tests/public.test.js"]
         if task.get("test_command", default_command) != default_command:
             raise HTTPException(422, "题目必须使用受支持的隔离测试命令")
         task["test_command"] = default_command
@@ -570,8 +599,8 @@ def validate_task_definition(data, expected_id=None):
         raise HTTPException(422, "hidden_test_path 无效或与初始文件冲突")
     task["hidden_test_path"] = hidden_path
     encoded_size = len(json.dumps(task, ensure_ascii=False))
-    if encoded_size > 750_000:
-        raise HTTPException(422, "题目定义不能超过 750 KB")
+    if encoded_size > 4_000_000:
+        raise HTTPException(422, "题目定义不能超过 4 MB")
     return task
 
 
@@ -830,9 +859,12 @@ def session_view(sid):
     r = enforce_deadline(sid)
     task = task_for(r["task_id"], r["task_version"])
     files = json.loads(r["files"])
-    entry_file = task["entry"]["file"]
-    edits = difflib.unified_diff(task["starter"][entry_file].splitlines(), files[entry_file].splitlines(),
-                                 fromfile=f"original/{entry_file}", tofile=f"current/{entry_file}", lineterm="")
+    edits = []
+    for name in sorted(files):
+        before = task["starter"].get(name, "")
+        if before != files[name]:
+            edits.extend(difflib.unified_diff(before.splitlines(), files[name].splitlines(),
+                         fromfile=f"original/{name}", tofile=f"current/{name}", lineterm=""))
     events = timeline(sid)
     ai_used = sum(1 for item in events if item["type"] == "agent_prompt")
     submission = json.loads(r["submission"]) if r["submission"] else None
@@ -884,7 +916,7 @@ def session_view(sid):
 
 class SaveFile(BaseModel):
     path: str
-    content: str = Field(max_length=100_000)
+    content: str = Field(max_length=300_000)
     revision: int | None = Field(default=None, ge=0)
 
 
@@ -1109,6 +1141,14 @@ def create_backup(request: Request):
     return {"ok": True, "file": target.name, "bytes": target.stat().st_size}
 
 
+def catalog_view(task):
+    data = public_task(task)
+    if data.get("repository"):
+        data["file_count"] = len(data.pop("starter"))
+        data.pop("assets", None)
+    return data
+
+
 @app.get("/api/tasks")
 def tasks(request: Request, role: str | None = None, level: str | None = None, type: str | None = None):
     current_user(request)
@@ -1119,13 +1159,13 @@ def tasks(request: Request, role: str | None = None, level: str | None = None, t
         result = [t for t in result if t["level"] == level]
     if type:
         result = [t for t in result if t["type"] == type]
-    return [public_task(t) for t in result]
+    return [catalog_view(t) for t in result]
 
 
 @app.get("/api/tasks/recommend")
 def recommend(request: Request, role: str = ""):
     require_role(request, "examiner")
-    return recommend_tasks(role, task_catalog())
+    return recommend_tasks(role, [catalog_view(t) for t in task_catalog()])
 
 
 @app.get("/api/admin/tasks")
@@ -1473,7 +1513,7 @@ def restore_version(sid: str, commit_id: str, data: RestoreVersion, request: Req
 
 
 def workspace_root(task):
-    return PurePosixPath(task["editable"][0]).parent
+    return PurePosixPath("repo") if task.get("repository") else PurePosixPath(task["editable"][0]).parent
 
 
 def validate_workspace_path(task, raw_path):
@@ -1482,7 +1522,7 @@ def validate_workspace_path(task, raw_path):
     path = PurePosixPath(raw_path)
     root = workspace_root(task)
     parts = path.parts
-    if (path.is_absolute() or raw_path != path.as_posix() or len(parts) > 8
+    if (path.is_absolute() or raw_path != path.as_posix() or len(parts) > (20 if task.get("repository") else 8)
             or any(part in ("", ".", "..") or part.startswith(".")
                    or re.search(r"[\x00-\x1f]", part) for part in parts)
             or len(parts) <= len(root.parts) or parts[:len(root.parts)] != root.parts):
@@ -1850,6 +1890,38 @@ def structural_check(code, entry_function, runtime="python"):
     return {"status": "structural", "summary": "语法与入口函数检查通过。但 Docker 不可用，未实际运行任何测试。", "passed": None, "total": None, "output": ""}
 
 
+def asset_path(task, path):
+    info = task.get("assets", {}).get(path)
+    if not info or not re.fullmatch(r"[0-9a-f]{64}",info[0]):
+        raise HTTPException(404, "资源不存在")
+    src = ROOT / "courseware" / "assets" / info[0]
+    if not src.is_file() or src.is_symlink() or src.stat().st_size != info[1]:
+        raise HTTPException(404, "未安装对应项目资源")
+    return src
+
+
+@app.get("/api/sessions/{sid}/asset")
+def read_project_asset(sid: str, path: str, request: Request):
+    row, _ = authorize_session(request, sid, examiner_read=True)
+    task = task_for(row["task_id"], row["task_version"])
+    return FileResponse(asset_path(task,path),filename=PurePosixPath(path).name,
+                        media_type="application/octet-stream")
+
+
+def materialize_assets(task, root):
+    # Resource placeholders stay small in the database, browser and Git history.
+    for name in task.get("assets", {}):
+        target = root / name
+        if root.resolve() not in target.resolve().parents:
+            raise ValueError("资源路径无效")
+        try:
+            source = asset_path(task,name)
+        except HTTPException:
+            continue  # Grading uses deterministic fixtures even on lightweight installations.
+        target.parent.mkdir(exist_ok=True,parents=True)
+        shutil.copyfile(source,target)
+
+
 def isolated_tests(task, files):
     entry_file = task["entry"]["file"]
     entry_function = task["entry"]["function"]
@@ -1877,6 +1949,7 @@ def isolated_tests(task, files):
                 target = work / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
+        materialize_assets(task,work)
         # IMPORTANT: no host subprocess of candidate code. Container requires local Docker daemon.
         default_images = {"python": PYTHON_RUNNER_IMAGE, "node": "node:22-slim",
                           "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
@@ -1986,6 +2059,7 @@ def materialize_terminal_workspace(work, task, files, directories):
             raise HTTPException(422, "工作区文件路径无效")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    materialize_assets(task,work)
     for path in directories:
         if validate_workspace_path(task, path) != path:
             raise HTTPException(422, "工作区文件夹路径无效")
@@ -2338,7 +2412,8 @@ class QwenModelController:
     ACTION_SCHEMA = (
         "可用动作（每步只输出一个合法 JSON 对象，不要输出 JSON 以外的文字）：\n"
         '{"action":"list_files","arguments":{}}\n'
-        '{"action":"read_file","arguments":{"path":"相对路径"}}\n'
+        '{"action":"search_files","arguments":{"query":"路径或源码关键词","offset":0}}\n'
+        '{"action":"read_file","arguments":{"path":"相对路径","offset":0,"max_chars":4000}}\n'
         '{"action":"edit_file","arguments":{"path":"相对路径","old_text":"精确匹配的旧代码片段","new_text":"替换后的新代码片段"}}\n'
         '{"action":"write_file","arguments":{"path":"相对路径","content":"完整文件内容"}}\n'
         '{"action":"run_command","arguments":{"command":["命令","参数",...]}}\n'
@@ -2376,13 +2451,14 @@ class QwenModelController:
         if self.intent == "edit":
             system += "\n用户已选择直接改码。必须实际调用编辑工具并成功保存，禁止仅提供代码示例或声称已改。"
         elif self.intent == "analyze":
-            system += "\n用户选择仅分析。只允许 list_files、read_file、finish_task，禁止修改或执行命令。"
+            system += "\n用户选择仅分析。只允许 list_files、search_files、read_file、finish_task，禁止修改或执行命令。"
         files = context.get("files") or []
         parts = [f"题目：{context.get('task', '')}"]
         if self.instruction:
             parts.append(f"用户最新指令：\n{self.instruction}")
         if self.editable_files:
-            parts.append("可编辑文件（其余初始文件为只读）：" + ", ".join(self.editable_files))
+            parts.append("部分可编辑文件：" + ", ".join(self.editable_files[:24]))
+            parts.append("大型仓库列表可能截断。用 search_files 跨目录检索接口、调用点与测试。用命中 offset 从 read_file 定位，分段追踪后再局部编辑。")
         if self.chat_history:
             chat_lines = []
             for item in self.chat_history[-6:]:
@@ -2403,7 +2479,7 @@ class QwenModelController:
         action = self._parse_action(answer)
         if not isinstance(action.get("action"), str):
             raise ValueError("模型未返回有效的工具名称")
-        if self.intent == "analyze" and action["action"] not in ("list_files", "read_file", "finish_task"):
+        if self.intent == "analyze" and action["action"] not in ("list_files", "read_file", "search_files", "finish_task"):
             raise ValueError("仅分析模式不能写文件或执行命令")
         if self.intent == "edit" and action["action"] == "finish_task" and not self.saved_edit:
             raise ValueError("尚未保存任何修改，请先读取目标文件并调用 edit_file 或 write_file")
@@ -2475,9 +2551,11 @@ class QwenModelController:
     def _format_tool_result(tool, result):
         if not isinstance(result, dict):
             return QwenModelController._summarize(result, 1000)
+        if tool == "search_files":
+            return json.dumps(result,ensure_ascii=False)
         if tool == "read_file":
             content = str(result.get("content", ""))
-            suffix = "\n...(已截断)" if len(content) > 4000 or result.get("truncated") else ""
+            suffix = f"\n...(已截断) next_offset={result.get('offset',0)+min(4000,len(content))}" if len(content) > 4000 or result.get("truncated") else ""
             return f"path={result.get('path')}\n```text\n{content[:4000]}{suffix}\n```"
         if tool in ("write_file", "edit_file"):
             diff = str(result.get("diff", ""))
@@ -2742,6 +2820,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
+    materialize_assets(task_obj,run_root)
     image, test_command = _harness_runtime_config(task_obj)
     event_q: queue.Queue = queue.Queue()
     controller = QwenModelController(
@@ -2906,6 +2985,7 @@ def start_harness(data: HarnessStart, request: Request):
     _cleanup_harness_runs()
     run_root = _harness_temp_dir()
     shutil.copytree(source, run_root, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+    materialize_assets(task_obj,run_root)
     task_label = data.task.strip() or task_obj.get("title", "")
     runner = HarnessRunner(
         run_root,

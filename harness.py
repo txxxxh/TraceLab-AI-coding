@@ -34,6 +34,7 @@ TERMINAL_STATES = {
 }
 ALLOWED_ACTIONS = {
     "list_files",
+    "search_files",
     "read_file",
     "edit_file",
     "write_file",
@@ -118,16 +119,49 @@ class WorkspaceTools:
         files.sort()
         return {"files": files[: max(1, min(limit, 500))]}
 
-    def read_file(self, path: str, max_chars: int = 12000) -> dict[str, Any]:
+    def search_files(self, query: str, offset: int = 0):
+        if not isinstance(query, str) or not query.strip() or len(query)>200:
+            raise ValueError("请输入 1 至 200 个字符的搜索词")
+        if not isinstance(offset,int) or offset < 0:
+            raise ValueError("offset 必须为非负整数")
+        query = query.casefold()
+        hits = []
+        skipped = 0
+        for path in self.list_files(500)["files"]:
+            file = self._path(path)
+            if file.stat().st_size > 500_000:
+                continue
+            try:
+                text = file.read_text(encoding="utf8")
+            except UnicodeDecodeError:
+                continue
+            pos = 0
+            for n,line in enumerate([path, *text.splitlines(keepends=True)]):
+                index = line.casefold().find(query)
+                if index >= 0:
+                    if skipped < offset:
+                        skipped += 1
+                    elif len(hits) == 16:
+                        return {"hits":hits,"next_offset":offset+len(hits)}
+                    else:
+                        hits.append({"path":path,"line":n,"offset":pos,
+                                     "snippet":line[max(index-50,0):index+120].strip()})
+                if n:
+                    pos += len(line)
+        return {"hits":hits,"next_offset":None}
+
+    def read_file(self, path: str, max_chars: int = 12000, offset: int = 0) -> dict[str, Any]:
         target = self._path(path)
         if not target.is_file():
             raise FileNotFoundError(path)
+        if not isinstance(offset,int) or offset<0 or not isinstance(max_chars,int) or max_chars<=0:
+            raise ValueError("invalid read range")
+        if target.stat().st_size > 500_000 or target.suffix.lower() in {".pth",".png",".jpeg",".xlsx"}:
+            raise ValueError("大型资源或二进制文件请用终端按需查看")
         text = target.read_text(encoding="utf-8", errors="replace")
-        return {
-            "path": path,
-            "content": text[:max_chars],
-            "truncated": len(text) > max_chars,
-        }
+        end = offset + min(12000,max_chars)
+        return {"path":path,"offset":offset,"content":text[offset:end],
+                "truncated":end<len(text),"next_offset":end if end<len(text) else None}
 
     def write_file(self, path: str, content: str) -> dict[str, Any]:
         if not isinstance(content, str):
@@ -375,8 +409,10 @@ class HarnessRunner:
         args = action.arguments
         if action.name == "list_files":
             return self.tools.list_files(args.get("limit", 100))
+        if action.name == "search_files":
+            return self.tools.search_files(args.get("query",""),args.get("offset",0))
         if action.name == "read_file":
-            return self.tools.read_file(args.get("path", ""), args.get("max_chars", 12000))
+            return self.tools.read_file(args.get("path", ""), args.get("max_chars", 4000),args.get("offset",0))
         if action.name == "edit_file":
             res = self.tools.edit_file(
                 args.get("path", ""),

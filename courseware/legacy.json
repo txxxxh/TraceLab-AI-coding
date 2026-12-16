@@ -1,0 +1,18 @@
+{
+  "course-acoustic-train": "90c5f6bf00b2633386a1a9ad5b16cc8c1914708f180632e6ae1e3598ff1f6665",
+  "course-acoustic-fft": "b4ac243388ae7473d05f8df1be920d765651a2d728a6bbfa04b3154949065c09",
+  "course-ddpg-rebalance": "5ad598fa6f257d79b6ce435be0890d1bc9c18dbf55ec2eeb8c6bcd3f38309aa9",
+  "course-ddpg-target": "77139221edd4fe67fa2689a2d614b1931662606826a957460bb17a4b02c1b41c",
+  "course-rag-fusion": "1d2eaba9a7aa0ef66b742dcf0a1473464f4139669f62ac21ad78c2985fd65100",
+  "course-rag-budget": "da63dbafd26c2cf1087aad58740bbb0fe225cd88c297837e7e053ff5be0dee41",
+  "course-circuit": "25d2dc1494d1790a081dd4bbd3baf3e8923e4b48e1a007fec70c9360224ff831",
+  "course-agent-vote": "121b3f80da06233a3177379a65421a8eb4b408bb20148dddecb501a15f2e9910",
+  "course-buffer-pool": "82065d52d2552f45fcdf7573dc5ec939d1c07000c0cfbf2ba2b24f29e5430575",
+  "course-mvcc": "8372584843f7dd6e1afb06d4f806211b1533e9615816e89ba6cb026a4a377c80",
+  "course-range-index": "56cb1448d5e2bac238f2f6f37db2df6bd72fb46c24c45f845f2be4755a2d5ca0",
+  "course-platform": "34afa80c67a905685e3f031bea320d89969b34500c9cfc2992f78eb1050a4904",
+  "course-seat-plan": "57f34ee435db53bcb9f81ecd2f6eb07fdebfac2e250d523842f5f3ef6ddb301d",
+  "course-seat-holds": "3114c061c8910ee8bb19744b01aab5da45381378269d4ac171498dab655af7b4",
+  "course-cinema-ledger": "1e34a164ff25a78ec4f304efc9ab5252be62f679279231801bee372b858c07a6",
+  "course-timed-path": "d0538a22f3ece3c7cd429644ef3782e29bf6c59896cb8558459718348b454cd4"
+}

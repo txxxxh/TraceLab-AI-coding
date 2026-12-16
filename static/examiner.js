@@ -41,7 +41,19 @@ function renderDetail(){
   controls.querySelectorAll('button').forEach(button=>button.onclick=()=>controlExam(button.dataset.action));
   $('metricEvents').textContent=events.length;$('metricEdits').textContent=events.filter(e=>e.type==='code_edited').length;$('metricAI').textContent=`${selected.ai_used}/${selected.ai_limit}`;
   $('metricTests').textContent=selected.last_result?.total?`${selected.last_result.passed}/${selected.last_result.total}`:'未运行';
-  $('liveCode').textContent=selected.files[selected.task.editable[0]]||'';$('codeFileLabel').textContent=`${selected.task.editable[0]} · 只读实时镜像`;$('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
+  const picker=$('liveFile');
+  const previous=picker.dataset.session===selected.id?picker.value:'';
+  picker.dataset.session=selected.id;
+  picker.hidden=!selected.task.repository;
+  const paths=Object.keys(selected.files).filter(path=>selected.task.editable.includes(path)||!(path in selected.task.starter));
+  picker.replaceChildren(...paths.map(path=>new Option(path,path)));
+  picker.value=paths.includes(previous)?previous:selected.task.editable[0];
+  picker.onchange=()=>{
+    $('liveCode').textContent=selected.files[picker.value]||'';
+    $('codeFileLabel').textContent=picker.value+' · 只读实时镜像';
+  };
+  picker.onchange();
+  $('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
   const test=selected.last_result;$('liveTest').innerHTML=test?`<div class="test-result-title">${escapeHTML(test.summary)}</div>${escapeHTML(test.output||'没有详细输出')}`:'尚未运行测试';
   $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);$('examinerReport').innerHTML=renderReport(selected);
   const gradeBtn=$('gradeSubmit');if(gradeBtn)gradeBtn.onclick=gradeQuality;
@@ -52,8 +64,9 @@ async function selectSession(id){selectedId=id;renderList();try{selected=await a
 function closeCreateDialog(){$('createExamOverlay').classList.add('hidden');}
 function renderTaskPreview(task){
   if(!task){$('taskPreview').textContent='题库暂无题目';return;}
+  const projectInfo=task.repository?'工程题 · '+task.file_count+' 个文件 · 建议 '+task.duration_minutes+' 分钟':'';
   const typeLabel=task.type==='bug-fix'?'Bug 修复':task.type==='feature'?'功能实现':task.type==='algorithm'?'算法':task.type;
-  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
+  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(projectInfo)}</p><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
 }
 function fillTaskSelect(list,recommended){
   $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
