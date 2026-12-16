@@ -216,7 +216,9 @@ function updateHeader() {
     $('llmCheckResult').textContent = session?.agent_mode==='live'?'已配置（尚未验证）':'未填写 API Key，当前是模拟模式';
     $('llmCheckResult').dataset.mode = session?.agent_mode || 'demo';
   }
-  $('submitBtn').disabled = !session||session.status==='submitted';
+  $('newSession').disabled=agentStreaming;
+  $('agentIntent').disabled=agentStreaming||session?.agent_mode!=='live';
+  $('submitBtn').disabled = agentStreaming||!session||session.status==='submitted';
   const locked=!session||session.status!=='active'||timeIsUp();
   const sendBtn=$('sendPrompt');
   if(agentStreaming){
@@ -235,8 +237,8 @@ function updateHeader() {
   $('terminalRunBtn').disabled = locked || terminalBusy;
   if(currentFile){
     const editable=isEditableFile(currentFile);
-    $('codeEditor').readOnly=!editable;
-    $('readOnlyFlag').textContent=editable?'可编辑':'只读';
+    $('codeEditor').readOnly=agentStreaming||!editable;
+    $('readOnlyFlag').textContent=agentStreaming?'AI 执行中':editable?'可编辑':'只读';
     $('editorFoot').textContent=editable?'UTF-8 · 自动保存':currentFile.endsWith('.md')?'Markdown · 只读':'UTF-8 · 只读';
   }
   $('newFolderBtn').disabled=locked;
@@ -334,14 +336,14 @@ function renderFile() {
   if(!session)return;
   const editable = isEditableFile(currentFile);
   $('codeEditor').value=session.files[currentFile] || '';
-  $('codeEditor').readOnly=!editable;
+  $('codeEditor').readOnly=agentStreaming||!editable;
   $('fileTabTitle').textContent=currentFile.split('/').at(-1);
   const md=currentFile.endsWith('.md');const icon=fileAppearance(currentFile);
   $('fileTabIcon').textContent=icon.label;
   $('fileTabIcon').className='file-icon '+icon.kind;
   $('fileBreadcrumb').textContent=currentFile;
   $('workspaceStatus').textContent=currentFile;
-  $('readOnlyFlag').textContent=editable?'可编辑':'只读';
+  $('readOnlyFlag').textContent=agentStreaming?'AI 执行中':editable?'可编辑':'只读';
   $('editorFoot').textContent=editable?'UTF-8 · 自动保存':md?'Markdown · 只读':'UTF-8 · 只读';
   document.querySelectorAll('.file-entry').forEach(el=>el.classList.toggle('active',el.dataset.file===currentFile));
   lastSavedCode=session.files[currentFile];
@@ -374,6 +376,7 @@ async function enterExam(mock=false){
   if($('startSession').disabled)return;
   const examCode=$('examCode').value.trim().toUpperCase();
   if(!mock&&!examCode){notify('请填写考官提供的考试码');$('examCode').focus();return;}
+  $('agentIntent').value='auto';
   $('startMock').disabled=$('startSession').disabled=true;
   try{
     session=mock?await api('/mock-exams',{method:'POST'}):await api('/exams/join',{method:'POST',body:JSON.stringify({exam_code:examCode})});
@@ -595,6 +598,7 @@ async function consumeAgentStream(path, payload, handlers){
     if(parsed.event==='start')handlers.onStart?.(parsed.data);
     else if(parsed.event==='agent_event')handlers.onAgentEvent?.(parsed.data);
     else if(parsed.event==='file_updated')handlers.onFileUpdated?.(parsed.data);
+    else if(parsed.event==='code_delta')handlers.onCodeDelta?.(parsed.data);
     else if(parsed.event==='delta')handlers.onDelta?.(parsed.data);
     else if(parsed.event==='done'){finished=true;handlers.onDone?.(parsed.data);}
     else if(parsed.event==='error')throw new Error(parsed.data?.detail||'Agent 流式输出失败');
@@ -633,13 +637,18 @@ async function sendPrompt(){
   if(agentStreaming){await stopAgentLoop();return;}
   if(!session||session.status!=='active')return;
   const field=$('agentPrompt');const prompt=field.value.trim();if(!prompt)return;
+  const intent=$('agentIntent').value;
+  if(intent==='edit'&&session.agent_mode!=='live'){notify('直接改码需要配置千问 API Key');return;}
   field.value='';agentStreaming=true;activeAgentRunId=null;agentStopping=false;updateHeader();
   const streamUI=appendStreamingBubbles(prompt);
+  const preview=document.createElement('pre');
+  preview.className='agent-code-preview hidden';
+  streamUI.bodyEl.before(preview);
   const turnBaseline={...(session.files||{})};
   try{
     await flushAll();
     Object.assign(turnBaseline, session.files||{});
-    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt},{
+    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent},{
       onStart:(data)=>{
         streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'qwen-flash'}`;
         activeAgentRunId=data.run_id||null;
@@ -649,7 +658,18 @@ async function sendPrompt(){
         }
         updateHeader();
       },
+      onCodeDelta:({content})=>{
+        preview.classList.remove('hidden');
+        preview.append(document.createTextNode(content));
+        preview.scrollTop=preview.scrollHeight;
+        $('agentChat').scrollTop=$('agentChat').scrollHeight;
+      },
       onAgentEvent:(ev)=>{
+        if(ev.type==='model_request'){
+          preview.textContent='';
+          preview.classList.add('hidden');
+          streamUI.bodyEl.textContent='';
+        }
         streamUI.statusEl.classList.remove('hidden');
         const stepPart=ev.step?`步骤 ${ev.step}/${ev.max_steps||12}`:'执行中';
         const tokPart=ev.token_usage?.total_tokens?` · ${ev.token_usage.total_tokens} tokens`:'';
@@ -696,7 +716,7 @@ async function sendPrompt(){
       },
       onDone:(data)=>{
         streamUI.bubbleEl.classList.remove('streaming');
-        if(data.answer&&!streamUI.bodyEl.textContent){
+        if(data.answer){
           streamUI.bodyEl.textContent=data.answer;
         }
         if(data.mode==='live'){
@@ -791,7 +811,7 @@ function setup(){
     }catch(e){$('llmCheckResult').textContent='连接失败：'+e.message;notify('连接失败，请检查配置');}
     finally{button.disabled=session?.agent_mode!=='live';}
   });
-  document.querySelectorAll('.prompt-suggestions button').forEach(x=>x.addEventListener('click',()=>{$('agentPrompt').value=x.dataset.prompt;$('agentPrompt').focus();}));
+  document.querySelectorAll('.prompt-suggestions button').forEach(x=>x.addEventListener('click',()=>{$('agentIntent').value=x.dataset.intent||'auto';$('agentPrompt').value=x.dataset.prompt;$('agentPrompt').focus();}));
   $('startSession').addEventListener('click',()=>enterExam());
   $('startMock').addEventListener('click',()=>enterExam(true));
   $('newFolderBtn').addEventListener('click',()=>showNewItem('folder'));
@@ -856,6 +876,7 @@ async function showVersions(){
   try{const rows=await api(`/sessions/${session.id}/versions`);if(!rows.length){$('versionList').innerHTML='<div class="version-empty">尚无 Git 版本记录</div>';return;}$('versionList').innerHTML=rows.map((r,i)=>`<button class="version-item" data-commit="${r.commit}"><strong>${escapeHTML(r.message)}</strong><span>${escapeHTML(r.short)}</span><time>${new Date(r.at).toLocaleString(authUser?.locale==='en'?'en-US':'zh-CN')}</time></button>`).join('');document.querySelectorAll('.version-item').forEach(button=>button.addEventListener('click',async()=>{document.querySelectorAll('.version-item').forEach(x=>x.classList.toggle('active',x===button));selectedVersionCommit=button.dataset.commit;$('versionCode').textContent='正在加载…';try{const version=await api(`/sessions/${session.id}/versions/${button.dataset.commit}?path=${encodeURIComponent(targetPath)}`);$('versionCode').textContent=version.content;}catch(e){$('versionCode').textContent=e.message;}}));document.querySelector('.version-item')?.click();}catch(e){$('versionList').innerHTML=`<div class="version-empty">${escapeHTML(e.message)}</div>`;}
 }
 function restoreVersion(){
+  if(agentStreaming){notify('请先停止 AI 再回退版本');return;}
   if(!session||session.status!=='active')return;
   if(!selectedVersionCommit){notify('请先在左侧选择一个版本');return;}
   confirmDialog('确认回退该文件？','当前文件将恢复到所选版本，当前内容会被覆盖。',async()=>{

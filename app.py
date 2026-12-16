@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import difflib
-import inspect
+from typing import Literal
 import json
 import os
 import queue
@@ -1654,7 +1654,7 @@ async def call_qwen(messages, max_tokens=900, json_mode=False):
         raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
 
 
-async def stream_qwen(messages, max_tokens=900):
+async def stream_qwen(messages, max_tokens=900, *, json_mode=False):
     """Stream Server-Sent Events deltas from Bailian Chat Completions API."""
     config = llm_settings()
     if not config["api_key"]:
@@ -1668,6 +1668,9 @@ async def stream_qwen(messages, max_tokens=900):
         "stream_options": {"include_usage": True},
         "messages": messages,
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    char_limit = 48000 if json_mode else 10000
     total_chars = 0
     token_usage = {}
     try:
@@ -1688,9 +1691,11 @@ async def stream_qwen(messages, max_tokens=900):
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
+                    if json_mode and choices[0].get("finish_reason") == "length":
+                        raise ValueError("Incomplete action")
                     delta = (choices[0].get("delta") or {}).get("content")
-                    if isinstance(delta, str) and delta and total_chars < 10000:
-                        piece = delta[:10000 - total_chars]
+                    if isinstance(delta, str) and delta and total_chars < char_limit:
+                        piece = delta[:char_limit - total_chars]
                         total_chars += len(piece)
                         yield ("delta", piece)
         if total_chars == 0:
@@ -2322,7 +2327,11 @@ class QwenModelController:
         '{"action":"finish_task","arguments":{"summary":"给用户的最终回复或修改总结"}}\n'
     )
 
-    def __init__(self, readme="", instruction="", chat_history=None, editable_files=None):
+    def __init__(self, readme="", instruction="", chat_history=None, editable_files=None,
+                 *, intent="auto", on_delta=None):
+        self.intent = intent
+        self.on_delta = on_delta
+        self.saved_edit = False
         self.readme = readme or ""
         self.instruction = (instruction or "").strip()
         self.chat_history = list(chat_history or [])
@@ -2344,6 +2353,10 @@ class QwenModelController:
             "4) 每步严格只输出一个合法 JSON 对象，字符串中的换行和引号必须正确转义。"
             "\n\n" + self.ACTION_SCHEMA
         )
+        if self.intent == "edit":
+            system += "\n用户已选择直接改码。必须实际调用编辑工具并成功保存，禁止仅提供代码示例或声称已改。"
+        elif self.intent == "analyze":
+            system += "\n用户选择仅分析。只允许 list_files、read_file、finish_task，禁止修改或执行命令。"
         files = context.get("files") or []
         parts = [f"题目：{context.get('task', '')}"]
         if self.instruction:
@@ -2361,18 +2374,57 @@ class QwenModelController:
         parts.append(f"本轮执行历史：\n{self._recent_history(history)}")
         parts.append("请输出下一步要执行的一个动作（只输出 JSON 对象）。")
         user = "\n\n".join(parts)
-        call_kwargs = {"max_tokens": 4096}
-        if "json_mode" in inspect.signature(call_qwen).parameters:
-            call_kwargs["json_mode"] = True
-        answer, usage = asyncio.run(call_qwen(
-            [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            **call_kwargs,
-        ))
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        answer, usage = asyncio.run(self._stream_action(messages))
         if isinstance(usage, dict):
             for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 if isinstance(usage.get(k), int):
                     self.token_usage[k] += usage[k]
-        return self._parse_action(answer)
+        action = self._parse_action(answer)
+        if not isinstance(action.get("action"), str):
+            raise ValueError("模型未返回有效的工具名称")
+        if self.intent == "analyze" and action["action"] not in ("list_files", "read_file", "finish_task"):
+            raise ValueError("仅分析模式不能写文件或执行命令")
+        if self.intent == "edit" and action["action"] == "finish_task" and not self.saved_edit:
+            raise ValueError("尚未保存任何修改，请先读取目标文件并调用 edit_file 或 write_file")
+        return action
+
+    async def _stream_action(self, messages):
+        # Show only the decoded user-facing field. Execute only a complete action.
+        text, usage, sent = "", {}, 0
+        field = None
+        async for kind, piece in stream_qwen(messages, max_tokens=8192, json_mode=True):
+            if kind == "usage":
+                usage = piece
+                continue
+            text += piece
+            if not self.on_delta:
+                continue
+            if field is None:
+                match = re.search(r'"action"\s*:\s*"(finish_task|write_file|edit_file)"', text)
+                if not match:
+                    continue
+                name = match.group(1)
+                if self.intent == "analyze" and name != "finish_task":
+                    continue
+                if name == "finish_task" and self.intent == "edit" and not self.saved_edit:
+                    continue
+                key = {"finish_task": "summary", "write_file": "content", "edit_file": "new_text"}[name]
+                field = re.search(r'(?<!\\)"' + key + r'"\s*:\s*"', text)
+                if not field:
+                    continue
+            raw = text[field.end():]
+            try:
+                value, _ = json.JSONDecoder().raw_decode('"' + raw + '"')
+            except ValueError:
+                # A chunk may end inside an escape sequence or Unicode codepoint.
+                continue
+            if value and 0xD800 <= ord(value[-1]) <= 0xDBFF:
+                value = value[:-1]
+            if len(value) > sent:
+                self.on_delta("delta" if name == "finish_task" else "code_delta", value[sent:])
+                sent = len(value)
+        return text, usage
 
     @staticmethod
     def _summarize(value, limit=400):
@@ -2523,9 +2575,9 @@ def _validate_agent_write_path(task, raw_path):
         raise ValueError(str(exc.detail)) from exc
 
 
-def _apply_session_file_write(sid, task, path, content, *, source="agent"):
+def _apply_session_file_write(sid, task, path, content, *, expected_revision, source="agent"):
     """Persist an agent file edit directly to the active session DB, audit log and Git repo."""
-    r = row_or_404(sid)
+    r = enforce_deadline(sid)
     if r["status"] != "active":
         raise ValueError("考试会话未处于进行中状态，无法修改文件")
     directories = json.loads(r["workspace_dirs"] or "[]")
@@ -2545,10 +2597,14 @@ def _apply_session_file_write(sid, task, path, content, *, source="agent"):
         files[path] = content
         directories = list(dict.fromkeys(directories + workspace_directories(task, path)))
         with db() as conn:
-            conn.execute(
-                "UPDATE sessions SET files=?,workspace_dirs=?,revision=revision+1 WHERE id=?",
-                (json.dumps(files, ensure_ascii=False), json.dumps(directories, ensure_ascii=False), sid),
+            written = conn.execute(
+                "UPDATE sessions SET files=?,workspace_dirs=?,revision=revision+1 "
+                "WHERE id=? AND revision=? AND status='active'",
+                (json.dumps(files, ensure_ascii=False), json.dumps(directories, ensure_ascii=False),
+                 sid, expected_revision),
             )
+            if written.rowcount != 1:
+                raise ValueError("工作区已变更，已阻止覆盖，请刷新后重试")
             event(conn, sid, "code_edited", {
                 "path": path,
                 "added": added,
@@ -2558,12 +2614,11 @@ def _apply_session_file_write(sid, task, path, content, *, source="agent"):
                 "diff": "\n".join(diff_lines)[:6000],
             })
         commit_session_file(sid, path, content)
-    current = row_or_404(sid)
     return {
         "path": path,
         "content": content,
-        "revision": current["revision"],
-        "directories": json.loads(current["workspace_dirs"] or "[]"),
+        "revision": expected_revision + int(changed),
+        "directories": directories,
         "created": created,
         "changed": changed,
         "added": added,
@@ -2601,6 +2656,7 @@ def _compact_harness_steps(events):
 
 
 class AgentLoopRequest(BaseModel):
+    intent: Literal["auto", "edit", "analyze"] = "auto"
     prompt: str = Field(min_length=1, max_length=4000)
     max_steps: int = Field(default=12, ge=1, le=30)
 
@@ -2608,16 +2664,18 @@ class AgentLoopRequest(BaseModel):
 @app.post("/api/sessions/{sid}/agent/loop")
 async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
     r, _ = authorize_session(request, sid)
-    require_active(r)
+    r = require_active(r)
     history_events = timeline(sid)
     used = sum(1 for item in history_events if item["type"] == "agent_prompt")
     if used >= r["ai_limit"]:
         raise HTTPException(429, f"AI 使用次数已达到考官设置的上限（{r['ai_limit']} 次）")
     task_obj = task_for(r["task_id"], r["task_version"])
     mode = agent_mode()
+    if data.intent == "edit" and mode != "live":
+        raise HTTPException(409, "直接改码需要配置千问 API Key")
     model = llm_settings()["model"] if mode == "live" else None
     with db() as conn:
-        event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode})
+        event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode, "intent": data.intent})
 
     if mode != "live":
         async def demo_stream():
@@ -2649,16 +2707,22 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
         target.write_text(content, encoding="utf-8")
 
     image, test_command = _harness_runtime_config(task_obj)
+    event_q: queue.Queue = queue.Queue()
     controller = QwenModelController(
+        intent=data.intent,
+        on_delta=lambda kind, content: event_q.put((kind, {"content": content})),
         readme=files.get("README.md") or task_obj["starter"].get("README.md", ""),
         instruction=data.prompt,
         chat_history=recent_chat,
         editable_files=task_obj["editable"],
     )
-    event_q: queue.Queue = queue.Queue()
+    expected_revision = r["revision"]
 
     def on_file_written(path: str, content: str, _diff: str) -> None:
-        update = _apply_session_file_write(sid, task_obj, path, content, source="agent")
+        nonlocal expected_revision
+        update = _apply_session_file_write(sid, task_obj, path, content, expected_revision=expected_revision)
+        expected_revision = update["revision"]
+        controller.saved_edit = True
         event_q.put(("file_updated", update))
 
     def on_event(ev: HarnessEvent) -> None:

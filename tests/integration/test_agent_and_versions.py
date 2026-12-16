@@ -213,11 +213,12 @@ def test_qwen_controller_next_action_calls_model(monkeypatch, isolated_app):
     monkeypatch.setattr(app_module, "agent_mode", lambda: "live")
     captured = {}
 
-    async def fake_call_qwen(messages, max_tokens=900):
+    async def fake_stream(messages, max_tokens, json_mode):
+        assert json_mode
         captured["messages"] = messages
-        return '```json\n{"action":"finish_task","arguments":{"summary":"done"}}\n```', {}
+        yield "delta", '```json\n{"action":"finish_task","arguments":{"summary":"done"}}\n```'
 
-    monkeypatch.setattr(app_module, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(app_module, "stream_qwen", fake_stream)
     ctrl = app_module.QwenModelController(readme="实现 sum_array")
     action = ctrl.next_action({"task": "数组求和", "files": ["src/sum.c"]}, [])
     assert action == {"action": "finish_task", "arguments": {"summary": "done"}}
@@ -298,14 +299,17 @@ def test_agent_loop_directly_edits_session_files_and_protects_readonly(monkeypat
         json.dumps({"action": "finish_task", "arguments": {"summary": f"已直接修改 {entry_file}"}}),
     ])
 
-    async def fake_call_qwen(messages, max_tokens=2400):
+    async def fake_stream(messages, max_tokens, json_mode):
+        assert json_mode
         # Verify user instruction is included in prompt
         assert "帮我直接修改入口文件" in messages[1]["content"]
-        return next(scripted_responses), {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        for char in next(scripted_responses):
+            yield "delta", char
+        yield "usage", {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
-    monkeypatch.setattr(server, "call_qwen", fake_call_qwen)
+    monkeypatch.setattr(server, "stream_qwen", fake_stream)
 
-    with client.stream("POST", f"/api/sessions/{sid}/agent/loop", json={"prompt": "帮我直接修改入口文件"}) as resp:
+    with client.stream("POST", f"/api/sessions/{sid}/agent/loop", json={"prompt": "帮我直接修改入口文件", "intent": "edit"}) as resp:
         assert resp.status_code == 200
         raw = "".join(resp.iter_text())
 
@@ -315,6 +319,11 @@ def test_agent_loop_directly_edits_session_files_and_protects_readonly(monkeypat
     assert events[0][1]["run_id"]
     file_updates = [payload for name, payload in events if name == "file_updated"]
     assert len(file_updates) == 1
+    answers = [d["content"] for name, d in events if name == "delta"]
+    assert len(answers) > 1 and "".join(answers) == events[-1][1]["answer"]
+    assert events[-1][1]["usage"]["total_tokens"] == 60
+    kinds = [name for name, _ in events]
+    assert kinds.index("code_delta") < kinds.index("file_updated") < kinds.index("delta")
     assert file_updates[0]["path"] == entry_file
     assert "# edited by agent" in file_updates[0]["content"]
     assert events[-1][0] == "done"
@@ -355,3 +364,52 @@ def test_empty_version_can_be_previewed_and_restored(session_factory, candidate_
     assert client.get(url, params={"path": path}).json()["content"] == ""
     assert client.put(base + "/file", json={"path": path, "content": "# changed"}).is_success
     assert client.post(url + "/restore", json={"path": path}).json()["files"][path] == ""
+
+
+def test_agent_permissions_and_streamed_patch(monkeypatch, candidate_client, isolated_app):
+    import json
+
+    client = candidate_client["client"]
+    initial = client.post("/api/sessions").json()
+    url = "/api/sessions/" + initial["id"]
+    path = initial["task"]["editable"][0]
+    old = initial["files"][path]
+    new = '# 中文 "引号" 😀\n' + old
+    patch = {"action": "edit_file", "arguments": {"path": path, "old_text": old, "new_text": new}}
+    finish = {"action": "finish_task", "arguments": {"summary": "完成\n检查"}}
+    script = iter([patch, finish, finish, patch, finish])
+
+    async def stream(*args, **kwargs):
+        for char in json.dumps(next(script)):
+            yield "delta", char
+
+    monkeypatch.setenv("LLM_API_KEY", "test-only")
+    monkeypatch.setattr(isolated_app, "stream_qwen", stream)
+
+    def run(intent):
+        response = client.post(url + "/agent/loop", json={"prompt": "测试", "intent": intent})
+        assert response.is_success
+        return parse_sse_events(response.text)
+
+    readonly = run("analyze")
+    assert not any(k in ("file_updated", "code_delta") for k, _ in readonly)
+    assert client.get(url).json()["files"][path] == old
+    edited = run("edit")
+    assert "".join(d["content"] for k, d in edited if k == "code_delta") == new
+    assert "".join(d["content"] for k, d in edited if k == "delta") == "完成\n检查"
+    assert edited[-1][1]["changed_files"] == [path]
+    assert client.get(url).json()["files"][path] == new
+
+
+def test_agent_cannot_overwrite_newer_revision(candidate_client, isolated_app):
+    import pytest
+
+    client = candidate_client["client"]
+    session = client.post("/api/sessions").json()
+    path = session["task"]["editable"][0]
+    url = "/api/sessions/" + session["id"]
+    assert client.put(url + "/file", json={"path": path, "content": "# manual"}).is_success
+    with pytest.raises(ValueError, match="已阻止覆盖"):
+        isolated_app._apply_session_file_write(
+            session["id"], session["task"], path, "# agent", expected_revision=session["revision"])
+    assert client.get(url).json()["files"][path] == "# manual"

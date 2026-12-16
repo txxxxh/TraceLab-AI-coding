@@ -9,3 +9,6 @@
 #mockGuide {background:#163247;color:#d2eaff;padding:14px 18px;border-radius:6px;margin:12px 0;font-size:14px;line-height:1.8}
 #mockGuide ol {margin:6px 0 0;padding-left:20px}
 #taskOverlay .task-dialog {max-height:88vh;overflow:auto}
+.agent-pane .prompt-suggestions {display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+#agentIntent {border:1px solid #505763;background:#222933;color:#b9deff;border-radius:5px;font-size:12px;padding:4px}
+.agent-code-preview {max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 monospace;background:#16232d;color:#bcf4d1;padding:8px}

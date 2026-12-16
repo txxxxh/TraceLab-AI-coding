@@ -143,7 +143,15 @@ class WorkspaceTools:
         removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
         changed = (not existed) or (old != content)
         if changed and self.on_file_written is not None:
-            self.on_file_written(path, content, diff)
+            try:
+                self.on_file_written(path, content, diff)
+            except Exception:
+                # A rejected save must not appear successful in the next tool call.
+                if existed:
+                    target.write_text(old, encoding="utf-8")
+                else:
+                    target.unlink(missing_ok=True)
+                raise
         return {
             "path": path,
             "changed": changed,

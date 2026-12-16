@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#181818" />
   <title>TraceLab · 编程考试</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216-2" />
+  <link rel="stylesheet" href="/static/style.css?v=20261216-3" />
   <link rel="stylesheet" href="/static/candidate-completion.css?v=20261104-3" />
   <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
@@ -79,7 +79,9 @@
       <aside class="agent-pane" id="agentPane">
         <div class="agent-head"><div><strong>AI 助手</strong><span id="agentModeTag">—</span></div><button id="checkLLM">检测连接</button></div>
         <div class="agent-chat" id="agentChat"><div class="chat-start"><strong>AI 助手</strong><p>可直接读取项目文件、修改源码并运行测试。输入指令后将自动执行 Agent Loop 直到完成。</p></div></div>
-        <div class="prompt-suggestions"><button data-prompt="帮我定位并修复当前代码的 bug，并运行测试验证。">自动修复并验证</button><button data-prompt="帮我分析当前代码可能存在的问题，先不要修改文件。">仅分析代码</button></div>
+        <div class="prompt-suggestions"><select id="agentIntent" aria-label="AI 工作模式" title="自动判断、直接修改源码或仅分析">
+          <option value="auto">自动</option><option value="edit">直接改码</option><option value="analyze">仅分析</option>
+        </select><button data-intent="edit" data-prompt="帮我定位并修复当前代码的 bug，并运行测试验证。">自动修复并验证</button><button data-intent="analyze" data-prompt="帮我分析当前代码可能存在的问题，先不要修改文件。">仅分析代码</button></div>
         <div class="agent-input"><textarea id="agentPrompt" rows="2" placeholder="输入编程指令或问题，Enter 发送（支持自动改文件与跑测试）"></textarea><button id="sendPrompt" aria-label="发送">发送</button></div>
         <div class="agent-connection"><span id="llmCheckResult">尚未检测连接</span></div>
       </aside>
@@ -98,6 +100,6 @@
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>考试记录</h2></div><button id="closeHistory">关闭</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><div class="history-actions" style="display:flex;gap:8px;align-items:center;"><button id="restoreVersionBtn" class="primary-btn" type="button">恢复此版本</button><button id="closeVersions" type="button">关闭</button></div></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-2"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261216-3"></script>
 </body>
 </html>
