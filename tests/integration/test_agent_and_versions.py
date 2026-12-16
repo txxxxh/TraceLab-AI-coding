@@ -413,3 +413,41 @@ def test_agent_cannot_overwrite_newer_revision(candidate_client, isolated_app):
         isolated_app._apply_session_file_write(
             session["id"], session["task"], path, "# agent", expected_revision=session["revision"])
     assert client.get(url).json()["files"][path] == "# manual"
+
+
+def test_qwen_range_index_paths_and_repeated_reads(monkeypatch, isolated_app, tmp_path):
+    import app
+    import json
+    import pytest
+    from harness import HarnessEvent, HarnessRunner
+    from tasks.course_range_index import TASK
+
+    for name, content in TASK["starter"].items():
+        target = tmp_path / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_text(content)
+    monkeypatch.setattr(app, "agent_mode", lambda: "live")
+    args = {"path": "repo/TDB-main/replay.h"}
+
+    async def fake_stream(messages, **kwargs):
+        listing = messages[1]["content"].split("当前工作区文件：")[1]
+        assert "repo/replay.h" in listing and "tests/public.cpp" in listing
+        yield "delta", json.dumps({"action": "read_file", "arguments": args})
+
+    monkeypatch.setattr(app, "stream_qwen", fake_stream)
+    ctrl = app.QwenModelController(readme=TASK["starter"]["README.md"], editable_files=TASK["editable"])
+    runner = HarnessRunner(tmp_path, ctrl)
+    ctx = runner.context()
+    for wrong, correct in [("repo/TDB-main/replay.h", "repo/replay.h"),
+                           ("repo/TDB-main/tests/public.cpp", "tests/public.cpp")]:
+        args["path"] = wrong
+        action = ctrl.next_action(ctx, [])
+        assert action["arguments"]["path"] == correct
+        assert runner.tools.read_file(correct)["content"]
+    history = [HarnessEvent(i, "model_action", action) for i in range(2)]
+    assert ctrl.next_action(ctx, history) == action
+    args["offset"] = 4000
+    assert ctrl.next_action(ctx, history)["arguments"]["offset"] == 4000
+    ctx["files"].append("other/public.cpp")
+    with pytest.raises(ValueError, match="同名文件"):
+        ctrl.next_action(ctx, [])

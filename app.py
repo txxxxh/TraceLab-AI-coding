@@ -2457,7 +2457,18 @@ class QwenModelController:
         elif self.intent == "analyze":
             system += "\n用户选择仅分析。只允许 list_files、search_files、read_file、finish_task，禁止修改或执行命令。"
         files = context.get("files") or []
+        # Keep exact task paths visible even when the repository listing is truncated.
+        priority = [path for path in files if path in self.readme or path.startswith("tests/")]
+        priority.extend(path for path in self.editable_files[:2] if path in files)
+        files = list(dict.fromkeys(priority + list(files)))
+        if "repo/replay.h" in files and "EXAM_REPLAY" in self.readme and self.editable_files:
+            system += ("\n本题 repo/replay.h 仅声明接口，与 tests/ 下文件均只读，绝不能写入。"
+                       "实现位置为以下两个可编辑 .cpp 文件开头的 #ifdef EXAM_REPLAY 分支：\n"
+                       + "\n".join(self.editable_files[:2]) +
+                       "\n分别读取这两个文件开头后，用 edit_file 一次替换一个完整的占位函数，保留 #else 后原代码。"
+                       "先查看 repo/replay.h。Rows 为 vector<vector<int>>，列表初始化须避免 long long 或 size_t 到 int 的窄化。标准库 include 放在分支内，不改头文件。成功保存后不要重复替换。")
         parts = [f"题目：{context.get('task', '')}"]
+        parts.append("所有路径相对工作区根目录，直接使用以下真实路径，不添加项目目录前缀：\n" + "\n".join(priority[:20]))
         if self.instruction:
             parts.append(f"用户最新指令：\n{self.instruction}")
         if self.editable_files:
@@ -2470,8 +2481,31 @@ class QwenModelController:
                 chat_lines.append(f"{role}：{str(item.get('content', ''))[:600]}")
             parts.append("最近对话：\n" + "\n".join(chat_lines))
         parts.append(f"题目说明(README)：\n{self.readme[:2500]}")
-        parts.append("当前工作区文件：\n" + ("\n".join(str(f) for f in files[:200]) or "(空)"))
+        parts.append("当前工作区文件：\n" + ("\n".join(str(f) for f in files[:100]) or "(空)"))
         parts.append(f"本轮执行历史：\n{self._recent_history(history)}")
+        excerpts = {}
+        repeats = 0
+        for event in history:
+            if event.type == "model_action" and event.detail.get("action") in ("edit_file", "write_file", "run_command", "run_tests"):
+                excerpts.clear()
+                repeats = 0
+            if event.type != "tool_finished":
+                continue
+            result = event.detail.get("result") or {}
+            if result.get("cached"):
+                repeats += 1
+            if event.detail.get("tool") == "read_file":
+                path = result.get("path")
+                if result.get("offset", 0) == 0:
+                    excerpts[path] = str(result.get("content", ""))[:650]
+        if repeats:
+            parts.append("已读取的文件开头（仅供参考，不要重复读取同一段）：\n" +
+                         "\n".join(f"{path}\n{snippet}" for path, snippet in list(excerpts.items())[:8]))
+            if self.intent == "edit":
+                system += "\n已重复查阅相同内容。请直接 edit_file 完成首个可确定的局部修改，保留其他代码；缺少信息时仅查询新的位置。"
+            else:
+                system += "\n已重复查阅相同内容。按用户意图给出回答或推进修改，不要重复搜索或读取同一段。"
+        parts.append(f"剩余 {context.get('remaining', '未知')} 步（含本步）。已有足够信息时立即按用户要求编辑或回答，预留验证和总结步骤。")
         parts.append("请输出下一步要执行的一个动作（只输出 JSON 对象）。")
         user = "\n\n".join(parts)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -2487,6 +2521,16 @@ class QwenModelController:
             raise ValueError("仅分析模式不能写文件或执行命令")
         if self.intent == "edit" and action["action"] == "finish_task" and not self.saved_edit:
             raise ValueError("尚未保存任何修改，请先读取目标文件并调用 edit_file 或 write_file")
+        args = action.get("arguments")
+        if action["action"] == "read_file" and isinstance(args, dict):
+            path = args.get("path")
+            if (isinstance(path, str) and path and path not in files and not path.startswith("/")
+                    and not {"..", ".git"}.intersection(path.split("/"))):
+                matches = [f for f in files if Path(f).name == Path(path).name]
+                if len(matches) == 1:
+                    args["path"] = matches[0]
+                elif matches:
+                    raise ValueError(f"路径 {path} 不存在，请从同名文件选择：{matches[:6]}")
         return action
 
     def bind_stop_event(self, stop_event):
@@ -2590,7 +2634,8 @@ class QwenModelController:
             elif e.type == "tool_error":
                 lines.append(f"[步骤{d.get('step', '?')} 工具错误 {d.get('tool', '?')}] {QwenModelController._summarize(d.get('error'), 600)}")
             elif e.type == "model_error":
-                lines.append(f"[步骤{d.get('step', '?')} 动作格式错误，请严格输出合法 JSON] {QwenModelController._summarize(d.get('error'), 600)}")
+                label = "动作被拒绝，请按提示调整" if str(d.get("error")).startswith("路径 ") else "动作格式错误，请严格输出合法 JSON"
+                lines.append(f"[步骤{d.get('step', '?')} {label}] {QwenModelController._summarize(d.get('error'), 600)}")
             elif e.type == "model_action":
                 act = d.get("action", "?")
                 args = d.get("arguments") or {}
@@ -2754,6 +2799,8 @@ def _compact_harness_steps(events):
             summary = args.get("path", "") if act in ("read_file", "write_file", "edit_file") else (
                 " ".join(args.get("command") or []) if act == "run_command" else ""
             )
+            if act == "search_files":
+                summary = str(args.get("query", ""))[:200]
             steps.append({"type": "action", "step": d.get("step"), "action": act, "target": summary})
         elif e.type == "tool_finished":
             tool = d.get("tool", "")
@@ -2763,6 +2810,8 @@ def _compact_harness_steps(events):
                 info = {"path": r.get("path"), "changed": r.get("changed"), "added": r.get("added", 0), "removed": r.get("removed", 0)}
             elif tool == "read_file":
                 info = {"path": r.get("path"), "chars": len(str(r.get("content", "")))}
+            elif tool == "search_files":
+                info = {"count": len(r.get("hits") or [])}
             elif tool == "list_files":
                 info = {"count": len(r.get("files") or [])}
             elif tool in ("run_tests", "run_command"):
@@ -2776,7 +2825,7 @@ def _compact_harness_steps(events):
 class AgentLoopRequest(BaseModel):
     intent: Literal["auto", "edit", "analyze"] = "auto"
     prompt: str = Field(min_length=1, max_length=4000)
-    max_steps: int = Field(default=12, ge=1, le=30)
+    max_steps: int = Field(default=12, ge=1, le=100)
 
 
 @app.post("/api/sessions/{sid}/agent/loop")

@@ -380,7 +380,8 @@ class HarnessRunner:
         return {
             "task": self.task,
             "workspace": str(self.workspace),
-            "files": self.tools.list_files()["files"],
+            "files": self.tools.list_files(500)["files"],
+            "remaining": self.max_steps - self.current_step + 1,
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -438,6 +439,7 @@ class HarnessRunner:
         self.status = RunStatus.RUNNING
         self.emit("run_started", {"run_id": self.run_id, "task": self.task, "mode": self.mode})
         errors = 0
+        lookups = {}
         try:
             for step in range(1, self.max_steps + 1):
                 self.current_step = step
@@ -476,7 +478,21 @@ class HarnessRunner:
                 try:
                     if action.name == "run_tests":
                         self.verification = "unavailable"
-                    tool_result = self.execute(action)
+                    # The run owns a private workspace. Commands can mutate it even on failure.
+                    if action.name in ("edit_file", "write_file", "run_tests", "run_command"):
+                        lookups.clear()
+                    if action.name in ("read_file", "search_files"):
+                        args = action.arguments
+                        key = (action.name, repr(args.get("offset", 0)),
+                               repr(args.get("path" if action.name == "read_file" else "query")),
+                               repr(args.get("max_chars", 4000)) if action.name == "read_file" else "")
+                        if key in lookups:
+                            tool_result = {**lookups[key], "cached": True}
+                        else:
+                            tool_result = self.execute(action)
+                            lookups[key] = tool_result
+                    else:
+                        tool_result = self.execute(action)
                     if action.name in ("edit_file", "write_file") and tool_result.get("changed"):
                         self.verification = "unverified"
                     elif action.name == "run_tests":

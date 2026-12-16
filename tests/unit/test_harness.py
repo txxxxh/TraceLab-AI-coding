@@ -370,3 +370,22 @@ def test_large_repository_search_and_offset(tmp_path):
     assert tools.search_files("module",16)["next_offset"] == 32
     with pytest.raises(ValueError):
         tools.read_file("zz.py", offset=-1)
+
+
+def test_repeat_lookup_cache_survives_three_retries_and_invalidates_on_edit(tmp_path):
+    (tmp_path / "test.cpp").write_text("old")
+    read = {"action": "read_file", "arguments": {"path": "test.cpp"}}
+    search = {"action": "search_files", "arguments": {"query": "old"}}
+    actions = [read] * 5 + [search] * 4 + [
+        {"action": "read_file", "arguments": {"path": "test.cpp", "offset": 1}},
+        {"action": "edit_file", "arguments": {"path": "test.cpp", "old_text": "old", "new_text": "new"}},
+        read, search, {"action": "finish_task", "arguments": {"summary": "done"}},
+    ]
+    runner = HarnessRunner(tmp_path, ScriptedModelController(actions))
+    runner.run()
+    assert runner.status == RunStatus.COMPLETED
+    results = [e.detail["result"] for e in runner.events if e.type == "tool_finished"]
+    assert sum(bool(r.get("cached")) for r in results) == 7
+    assert results[9]["content"] == "ld"
+    assert results[-2]["content"] == "new"
+    assert results[-1]["hits"] == []

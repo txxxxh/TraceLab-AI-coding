@@ -120,6 +120,7 @@ function formatAgentStepLine(ev){
   if(ev.type==='tool_finished'){
     const r=d.result||{};
     if(d.tool==='list_files') return {kind:'ok', text:`共 ${(r.files||[]).length} 个文件`};
+    if(d.tool==='search_files') return {kind:'ok', text:`搜索返回 ${(r.hits||[]).length} 条结果`};
     if(d.tool==='read_file') return {kind:'ok', text:`已读取 ${r.path||''} (${r.chars ?? (r.content||'').length} 字符)`};
     if(d.tool==='write_file'||d.tool==='edit_file'){
       const delta=(r.added||r.removed)?` (+${r.added||0}/-${r.removed||0})`:'';
@@ -150,6 +151,7 @@ function renderSavedStepsHtml(detail){
       const info=s.info||{};
       if(s.tool==='write_file'||s.tool==='edit_file') return `<div class="agent-step-item write">✎ 已修改 ${escapeHTML(info.path||'')} (+${info.added||0}/-${info.removed||0})</div>`;
       if(s.tool==='run_tests'||s.tool==='run_command') return `<div class="agent-step-item ${info.exit_code===0?'ok':'warn'}">${info.exit_code===0?'✓':'!'} ${escapeHTML(s.tool)} (exit ${info.exit_code ?? 'N/A'})</div>`;
+      if(s.tool==='search_files') return `<div class="agent-step-item ok">✓ 搜索返回 ${Number(info.count)||0} 条结果</div>`;
       if(s.tool==='read_file') return `<div class="agent-step-item ok">✓ 读取 ${escapeHTML(info.path||'')}</div>`;
       if(s.tool==='list_files') return `<div class="agent-step-item ok">✓ 列出 ${info.count||0} 个文件</div>`;
     }
@@ -693,7 +695,8 @@ async function sendPrompt(){
   try{
     await flushAll();
     Object.assign(turnBaseline, session.files||{});
-    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent,max_steps:session.task.repository?24:12},{
+    const stepLimit = session.task.repository ? 100 : 12;
+    await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent,max_steps:stepLimit},{
       onStart:(data)=>{
         streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'qwen-flash'}`;
         activeAgentRunId=data.run_id||null;
@@ -716,7 +719,7 @@ async function sendPrompt(){
           streamUI.bodyEl.textContent='';
         }
         streamUI.statusEl.classList.remove('hidden');
-        const stepPart=ev.step?`步骤 ${ev.step}/${ev.max_steps||12}`:'执行中';
+        const stepPart=ev.step?`步骤 ${ev.step}/${ev.max_steps||stepLimit}`:'执行中';
         const tokPart=ev.token_usage?.total_tokens?` · ${ev.token_usage.total_tokens} tokens`:'';
         if(ev.type==='model_request') streamUI.statusEl.textContent=`思考中 · ${stepPart}${tokPart}`;
         else if(ev.type==='tool_started') streamUI.statusEl.textContent=`执行 ${ev.detail?.tool||''} · ${stepPart}${tokPart}`;
