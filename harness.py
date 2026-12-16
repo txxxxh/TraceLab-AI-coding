@@ -82,6 +82,7 @@ class WorkspaceTools:
         root: str | Path,
         stop_event: threading.Event | None = None,
         image: str | None = None,
+        native_tests: bool = False,
         write_validator: Callable[[str], str] | None = None,
         on_file_written: Callable[[str, str, str], None] | None = None,
     ):
@@ -89,6 +90,7 @@ class WorkspaceTools:
         self.root.mkdir(parents=True, exist_ok=True)
         self.stop_event = stop_event or threading.Event()
         self.image = image or os.environ.get("PYTHON_RUNNER_IMAGE") or "python:3.12-slim"
+        self.native_tests = native_tests
         self.write_validator = write_validator
         self.on_file_written = on_file_written
 
@@ -201,7 +203,8 @@ class WorkspaceTools:
             "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
-            "--user=65534:65534", "--tmpfs=/tmp:rw,nosuid,noexec,size=16m",
+            "--user=65534:65534",
+            ("--tmpfs=/tmp:rw,nosuid,size=16m" if self.native_tests else "--tmpfs=/tmp:rw,nosuid,noexec,size=16m"),
             "--mount", f"type=bind,src={self.root},dst=/workspace,readonly",
             "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
             self.image, *command,
@@ -286,6 +289,7 @@ class HarnessRunner:
         test_command: list[str] | None = None,
         max_errors: int = 3,
         image: str | None = None,
+        native_tests: bool = False,
         write_validator: Callable[[str], str] | None = None,
         on_file_written: Callable[[str, str, str], None] | None = None,
         on_event: Callable[[HarnessEvent], None] | None = None,
@@ -310,11 +314,15 @@ class HarnessRunner:
         self.events: list[HarnessEvent] = []
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self.verification = "not_run"
+        if hasattr(controller, "bind_stop_event"):
+            controller.bind_stop_event(self._stop_event)
         self._on_event = on_event
         self.tools = WorkspaceTools(
             self.workspace,
             self._stop_event,
             image=image,
+            native_tests=native_tests,
             write_validator=write_validator,
             on_file_written=on_file_written,
         )
@@ -353,6 +361,7 @@ class HarnessRunner:
                 "error": self.error,
                 "result": self.result,
                 "score": self.score,
+                "verification": self.verification,
                 "changed_files": list(self.changed_files),
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
@@ -429,7 +438,17 @@ class HarnessRunner:
                 self.status = RunStatus.EXECUTING_TOOL
                 self.emit("tool_started", {"step": step, "tool": action.name})
                 try:
+                    if action.name == "run_tests":
+                        self.verification = "unavailable"
                     tool_result = self.execute(action)
+                    if action.name in ("edit_file", "write_file") and tool_result.get("changed"):
+                        self.verification = "unverified"
+                    elif action.name == "run_tests":
+                        code = tool_result.get("exit_code")
+                        if tool_result.get("timed_out"):
+                            self.verification = "timeout"
+                        elif tool_result.get("sandbox") and code not in (None, 125, 126, 127):
+                            self.verification = "passed" if code == 0 else "failed"
                     self.emit("tool_finished", {"step": step, "tool": action.name, "result": tool_result})
                     errors = 0
                 except InterruptedError:

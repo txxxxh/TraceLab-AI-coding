@@ -148,7 +148,7 @@ function renderSavedStepsHtml(detail){
     if(s.type==='tool_result'){
       const info=s.info||{};
       if(s.tool==='write_file'||s.tool==='edit_file') return `<div class="agent-step-item write">✎ 已修改 ${escapeHTML(info.path||'')} (+${info.added||0}/-${info.removed||0})</div>`;
-      if(s.tool==='run_tests'||s.tool==='run_command') return `<div class="agent-step-item ${info.exit_code===0?'ok':'warn'}">✓ ${escapeHTML(s.tool)} (exit ${info.exit_code ?? 'N/A'})</div>`;
+      if(s.tool==='run_tests'||s.tool==='run_command') return `<div class="agent-step-item ${info.exit_code===0?'ok':'warn'}">${info.exit_code===0?'✓':'!'} ${escapeHTML(s.tool)} (exit ${info.exit_code ?? 'N/A'})</div>`;
       if(s.tool==='read_file') return `<div class="agent-step-item ok">✓ 读取 ${escapeHTML(info.path||'')}</div>`;
       if(s.tool==='list_files') return `<div class="agent-step-item ok">✓ 列出 ${info.count||0} 个文件</div>`;
     }
@@ -158,8 +158,9 @@ function renderSavedStepsHtml(detail){
     return '';
   }).filter(Boolean).join('');
   const chips=changed.map(p=>`<button type="button" class="agent-file-chip" data-open-file="${escapeHTML(p)}">✎ ${escapeHTML(p)}</button>`).join('');
+  const verdict={passed:'公开测试通过',failed:'公开测试失败',timeout:'测试超时',unavailable:'测试环境不可用',unverified:'改动尚未复测',not_run:'未运行测试'}[detail.verification];
   const summaryLabel=changed.length?`执行过程 · 修改 ${changed.length} 个文件`:`执行过程 · ${steps.length} 条记录`;
-  return `<details class="agent-steps-history"><summary>${escapeHTML(summaryLabel)}</summary><div class="agent-loop-steps">${items}</div>${chips?`<div class="agent-changed-files">${chips}</div>`:''}</details>`;
+  return `<details class="agent-steps-history"><summary>${escapeHTML(summaryLabel)}${verdict?' · '+verdict:''}</summary><div class="agent-loop-steps">${items}</div>${chips?`<div class="agent-changed-files">${chips}</div>`:''}</details>`;
 }
 let selectedVersionCommit = null;
 

@@ -10,6 +10,9 @@ from harness import Action, HarnessRunner, RunStatus, ScriptedModelController, W
 from tasks import get_task
 
 
+REAL_WHICH = shutil.which
+
+
 def _docker_ready():
     if not shutil.which("docker"):
         return False
@@ -238,3 +241,116 @@ def test_runner_abort_in_docker(tmp_path):
     r.abort()
     t.join(3)
     assert r.status is RunStatus.ABORTED
+
+
+def test_harness_latest_edit_invalidates_pass(tmp_path, monkeypatch):
+    runner = HarnessRunner(tmp_path, ScriptedModelController([
+        {"action": "run_tests"},
+        {"action": "write_file", "arguments": {"path": "app/a.py", "content": "value = 1"}},
+        {"action": "finish_task"},
+    ]))
+    monkeypatch.setattr(runner.tools, "run_command", lambda *args: {"sandbox": True, "exit_code": 0})
+    runner.run()
+    assert runner.snapshot()["verification"] == "unverified"
+
+
+def test_cancel_pending_qwen_stream(tmp_path, isolated_app, monkeypatch):
+    import asyncio
+
+    started, closed = threading.Event(), threading.Event()
+
+    async def blocked(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.sleep(20)
+            yield "delta", "late"
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(isolated_app, "stream_qwen", blocked)
+    monkeypatch.setattr(isolated_app, "agent_mode", lambda: "live")
+    runner = HarnessRunner(tmp_path, isolated_app.QwenModelController())
+    thread = threading.Thread(target=runner.run, daemon=True)
+    thread.start()
+    assert started.wait(3)
+    assert runner.abort()
+    thread.join(2)
+    assert closed.is_set() and runner.status == RunStatus.ABORTED
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="需要本地 GCC 评测镜像和 Docker")
+@pytest.mark.real_service
+def test_harness_native_repair(tmp_path, monkeypatch):
+    # isolated_app hides Docker for the rest of the session.
+    monkeypatch.setattr(shutil, "which", REAL_WHICH)
+    task = get_task("backend-cpp-unique")
+    if subprocess.run(["docker", "image", "inspect", task["image"]], capture_output=True).returncode:
+        pytest.skip("本机没有 GCC 评测镜像")
+    for name, content in task["starter"].items():
+        target = tmp_path / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_text(content, encoding="utf8")
+    runner = HarnessRunner(tmp_path, ScriptedModelController([
+        {"action": "read_file", "arguments": {"path": "src/unique.cpp"}},
+        {"action": "run_tests"},
+        {"action": "edit_file", "arguments": {"path": "src/unique.cpp",
+         "old_text": "    return {};", "new_text": """
+    std::vector<int> out;
+    for (int value : values) {
+        bool found = false;
+        for (int x : out) if (x == value) found = true;
+        if (!found) out.push_back(value);
+    }
+    return out;"""}},
+        {"action": "run_tests"},
+        {"action": "finish_task"},
+    ]), image=task["image"], test_command=task["test_command"], native_tests=True)
+    runner.run()
+    codes = [e.detail["result"]["exit_code"] for e in runner.events
+             if e.type == "tool_finished" and e.detail["tool"] == "run_tests"]
+    assert len(codes) == 2 and codes[0] != 0 and codes[1] == 0
+    assert runner.verification == "passed"
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="需要 Docker")
+@pytest.mark.real_service
+def test_harness_replay_python(tmp_path, monkeypatch):
+    # isolated_app hides Docker for the rest of the session.
+    monkeypatch.setattr(shutil, "which", REAL_WHICH)
+    task = get_task("backend-decimal-fix")
+    image = "tracelab-python-runner:3.12-v1"
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
+        pytest.skip("未安装 Python 镜像")
+    for name, content in task["starter"].items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    path = task["entry"]["file"]
+    # Existing public cases also pass on the broken starter. Reproduce the rounding bug.
+    (tmp_path / "tests/test_regression.py").write_text(
+        "import unittest\nfrom app.pricing import calculate_total\n"
+        "class Regression(unittest.TestCase):\n"
+        "    def test_round(self): self.assertEqual(calculate_total(['2.675']), '2.68')\n")
+    runner = HarnessRunner(tmp_path, ScriptedModelController([
+        {"action": "list_files"},
+        {"action": "read_file", "arguments": {"path": path}},
+        {"action": "run_tests"},
+        {"action": "edit_file", "arguments": {"path": path,
+         "old_text": "    subtotal" + task["starter"][path].split("    subtotal", 1)[1],
+         "new_text": """    from decimal import Decimal, ROUND_HALF_UP
+    values = [Decimal(p) for p in prices]
+    if type(discount_percent) is not int or not 0 <= discount_percent <= 100 or any(p < 0 for p in values):
+        raise ValueError()
+    total = sum(values, Decimal(0)) * (100 - discount_percent) / 100
+    return str(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+"""}},
+        {"action": "run_tests"},
+        {"action": "finish_task"},
+    ]), test_command=["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"], image=image)
+    runner.run()
+    results = [e.detail["result"] for e in runner.events
+               if e.type == "tool_finished" and e.detail["tool"] == "run_tests"]
+    for result in results:
+        print(result["exit_code"], result["stderr"][-300:])
+    assert [r["exit_code"] for r in results] == [1, 0]
+    assert runner.verification == "passed" and runner.changed_files == [path]

@@ -236,6 +236,15 @@ def now():
 def seed_task_bank(conn):
     for task in TASKS:
         task_id = task["id"]
+        # Only repair the two exact, unedited v1 fixtures containing diff markers.
+        if task_id in {"backend-c-sum", "backend-cpp-unique"}:
+            path = next(k for k in task["starter"] if k.startswith("tests/"))
+            broken = dict(task, starter=dict(task["starter"]))
+            broken["starter"][path] = task["starter"][path].replace("\n", "\n+").removesuffix("+")
+            broken["hidden_tests"] = task["hidden_tests"].replace("\n", "\n+").removesuffix("+")
+            conn.execute("""UPDATE question_task_versions SET definition=?
+                WHERE task_id=? AND version=1 AND created_by_user_id IS NULL AND definition=?""",
+                (json.dumps(task, ensure_ascii=False), task_id, json.dumps(broken, ensure_ascii=False)))
         timestamp = now()
         conn.execute("""INSERT INTO question_tasks
             (task_id,current_version,active,created_at,updated_at) VALUES(?,1,1,?,?)
@@ -2332,6 +2341,7 @@ class QwenModelController:
         self.intent = intent
         self.on_delta = on_delta
         self.saved_edit = False
+        self.stop_event = None
         self.readme = readme or ""
         self.instruction = (instruction or "").strip()
         self.chat_history = list(chat_history or [])
@@ -2389,7 +2399,23 @@ class QwenModelController:
             raise ValueError("尚未保存任何修改，请先读取目标文件并调用 edit_file 或 write_file")
         return action
 
+    def bind_stop_event(self, stop_event):
+        self.stop_event = stop_event
+
     async def _stream_action(self, messages):
+        request = asyncio.create_task(self._consume_action(messages))
+        try:
+            while not request.done():
+                if self.stop_event and self.stop_event.is_set():
+                    raise InterruptedError("run aborted")
+                await asyncio.wait({request}, timeout=0.1)
+            return request.result()
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    async def _consume_action(self, messages):
         # Show only the decoded user-facing field. Execute only a complete action.
         text, usage, sent = "", {}, 0
         field = None
@@ -2756,6 +2782,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
         mode="live",
         max_steps=data.max_steps,
         test_command=test_command,
+        native_tests=task_obj.get("runtime") in ("c", "cpp"),
         image=image,
         write_validator=lambda p: _validate_agent_write_path(task_obj, p),
         on_file_written=on_file_written,
@@ -2809,6 +2836,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
                                 "usage": usage,
                                 "changed_files": list(runner.changed_files),
                                 "steps": steps_trace,
+                                "verification": runner.verification,
                                 "status": runner.status.value,
                                 "run_id": runner.run_id,
                             })
@@ -2827,6 +2855,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
                             "usage": usage,
                             "changed_files": list(runner.changed_files),
                             "steps": steps_trace,
+                            "verification": runner.verification,
                             "status": runner.status.value,
                             "run_id": runner.run_id,
                         })
@@ -2875,7 +2904,9 @@ def start_harness(data: HarnessStart, request: Request):
         mode=data.mode,
         max_steps=data.max_steps,
         test_command=test_command,
+        native_tests=task_obj.get("runtime") in ("c", "cpp"),
         image=image,
+        write_validator=lambda p: _validate_agent_write_path(task_obj, p),
     )
     runner.session_id = data.session_id
     runner.run_root = run_root
@@ -2890,7 +2921,8 @@ def start_harness(data: HarnessStart, request: Request):
                 for p in run_root.rglob("*")
                 if p.is_file() and is_editable_file_path(task_obj, p.relative_to(run_root).as_posix())
             }
-            runner.score = isolated_tests(task_obj, files)
+            if runner.status is RunStatus.COMPLETED:
+                runner.score = isolated_tests(task_obj, files)
         except Exception as exc:
             runner.score = {"status": "score_error", "summary": f"判分失败：{type(exc).__name__}", "passed": None, "total": None}
         runner.finished_at = time.time()
