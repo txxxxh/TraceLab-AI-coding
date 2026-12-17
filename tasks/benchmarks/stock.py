@@ -2,7 +2,7 @@ import random
 from .engine import predict
 
 
-def replay(policy, seed):
+def replay(policy, seed, trace=None):
     rng = random.Random(seed)
     bins = [0, 0, 12]
     inbound = [0] * 94
@@ -20,6 +20,8 @@ def replay(policy, seed):
                     inbound[day+2]/20, forecast/20, lag/3, promo, (day%14)/14]
         qty = min(30, max(0, round(20*predict(policy, features))))
         inbound[day+lag] += qty
+        if trace is not None:
+            trace.append((lag, qty, actual))
         orders += int(qty > 0)
         volume += qty
         demand += actual

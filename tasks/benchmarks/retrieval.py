@@ -4,7 +4,7 @@ from statistics import mean
 from .engine import predict
 
 
-def replay(policy, seed):
+def replay(policy, seed, trace=None):
     rng = random.Random(seed)
     quality, coverage, stale, spent = [], [], [], []
     for q in range(64):
@@ -20,6 +20,9 @@ def replay(policy, seed):
             outdated = age > .72 and q % 3 != 0
             docs.append((topic, source, grade, age, cost, lex, sem, outdated))
         remaining = budget
+        selected = []
+        if trace is not None:
+            trace.append((budget, docs, selected))
         seen, sources = set(), set()
         gain = bad = 0
         for slot in range(5):
@@ -35,6 +38,7 @@ def replay(policy, seed):
             if score <= 0:
                 break
             topic, source, grade, age, cost, lex, sem, old = docs[-neg]
+            selected.append(-neg)
             remaining -= cost
             sources.add(source)
             bad += old

@@ -13,7 +13,7 @@ def ranks(values):
     return result
 
 
-def replay(policy, seed):
+def replay(policy, seed, trace=None):
     rng = random.Random(seed)
     held = set()
     nav = high = 1.
@@ -32,6 +32,8 @@ def replay(policy, seed):
             returns.append(.004 * signal + rng.gauss(0, .009 + risk * .003))
             scores.append(predict(policy, [history[i], cheap, flow, risk, regime,
                                             float(i in held), trend, i % 4 / 3]))
+        if trace is not None:
+            trace.append((scores, returns))
         a, b = ranks(scores), ranks(returns)
         cov = sum((x-11.5)*(y-11.5) for x,y in zip(a,b))
         denom = (sum((x-11.5)**2 for x in a)*1150)**.5

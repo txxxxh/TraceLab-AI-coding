@@ -20,6 +20,8 @@ def project(slug, title, role, order, seeds):
     editable = ["app/train.py", "app/search.py", "app/validation.py", "app/report.md"]
     for name in editable:
         starter[name] = read(name.split("/")[-1])
+    editable.append("app/audit.py")
+    starter["app/audit.py"] = 'def reconcile(trace):\n    """独立重建业务指标，详见 README。"""\n    raise NotImplementedError\n'
     evaluator = engine + "\n" + simulator.replace("from .engine import predict", "") + f"""
 import os
 from pathlib import Path

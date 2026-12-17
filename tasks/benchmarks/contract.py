@@ -6,6 +6,14 @@ from lab.scenario import replay
 
 
 class Contract(unittest.TestCase):
+    def test_audit(self):
+        from app.audit import reconcile
+        trace = []
+        expected = replay([[0, -1, .5, None]], 0, trace)
+        actual = reconcile(trace)
+        for key, value in expected.items():
+            self.assertAlmostEqual(actual[key], value, delta=1e-7)
+
     def test_summary(self):
         self.assertEqual(tuple(summarize([1, 3])), (2, 1, 1))
 
