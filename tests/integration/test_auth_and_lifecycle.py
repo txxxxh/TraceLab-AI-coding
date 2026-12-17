@@ -169,3 +169,45 @@ def test_candidate_terminal_uses_visible_snapshot_and_stays_in_workspace(
     assert client.post(f"/api/sessions/{sid}/terminal", json={"command": "pwd\nls"}).status_code == 422
     assert examiner.post(f"/api/sessions/{sid}/terminal", json={"command": "ls"}).status_code == 403
     assert any(item["type"] == "terminal_command" for item in client.get(f"/api/sessions/{sid}").json()["events"])
+
+
+def test_new_registration_rules_and_username_uniqueness(guest_client):
+    account = {"username": "Unique_User", "display_name": "同名", "role": "candidate"}
+    for password in ("abc1234", "abcdefgh", "12345678", "1234567!", "abcdefg!", "a" * 128 + "1"):
+        assert guest_client.post("/api/auth/register", json=dict(account, password=password)).status_code == 422
+    account["password"] = "abcdefg1"
+    assert guest_client.post("/api/auth/register", json=account).status_code == 200
+    for name in ("Unique_User", "unique_USER"):
+        duplicate = dict(account, username=name, role="examiner")
+        assert guest_client.post("/api/auth/register", json=duplicate).status_code == 409
+    other = dict(account, username="Other_User", password="A!" + "1" * 126)
+    assert guest_client.post("/api/auth/register", json=other).status_code == 200
+
+
+def test_legacy_password_login(guest_client, isolated_app):
+    salt, digest = isolated_app.password_digest("123456")
+    with isolated_app.db() as conn:
+        conn.execute("""INSERT INTO users
+            (id,username,display_name,password_hash,password_salt,role,created_at,locale)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            ("legacy-id", "LegacyUser", "旧账号", digest, salt, "candidate", isolated_app.now(), "zh-CN"))
+    login = guest_client.post("/api/auth/login", json={"username": "legacyuser", "password": "123456"})
+    assert login.status_code == 200
+    assert login.json()["username"] == "LegacyUser"
+
+
+def test_concurrent_registration_same_username(isolated_app):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    ready = Barrier(2)
+
+    def register(name):
+        with TestClient(isolated_app.app) as client:
+            ready.wait(timeout=5)
+            return client.post("/api/auth/register", json={
+                "username": name, "display_name": name, "password": "Strong88", "role": "candidate",
+            }).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(register, ["RaceUser", "raceuser"])) == [200, 409]

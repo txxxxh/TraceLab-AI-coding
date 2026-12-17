@@ -969,7 +969,7 @@ class JoinExam(BaseModel):
 class RegisterAccount(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_\-]+$")
     display_name: str = Field(min_length=1, max_length=60)
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     role: str = Field(pattern=r"^(candidate|examiner)$")
     locale: str = Field(default="zh-CN", pattern=r"^(zh-CN|en)$")
 
@@ -1016,15 +1016,18 @@ def register(data: RegisterAccount, response: Response):
     display_name = data.display_name.strip()
     if not display_name:
         raise HTTPException(422, "请填写姓名")
+    if not re.search(r"[A-Za-z]", data.password) or not re.search(r"[0-9]", data.password):
+        raise HTTPException(422, "密码须为 8–128 位，包含英文字母和数字")
     salt, digest = password_digest(data.password)
     user_id = str(uuid.uuid4())
     with db() as conn:
-        if conn.execute("SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone():
-            raise HTTPException(409, "用户名已注册，请直接登录")
-        conn.execute("""INSERT INTO users
+        # Let the case-insensitive unique constraint arbitrate concurrent registrations.
+        inserted = conn.execute("""INSERT INTO users
             (id,username,display_name,password_hash,password_salt,role,created_at,locale)
-            VALUES(?,?,?,?,?,?,?,?)""",
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
             (user_id, username, display_name, digest, salt, data.role, now(), data.locale))
+        if inserted.rowcount != 1:
+            raise HTTPException(409, "用户名已注册，请直接登录")
         create_login(conn, user_id, response)
     return {"id": user_id, "username": username, "display_name": display_name,
             "role": data.role, "locale": data.locale,

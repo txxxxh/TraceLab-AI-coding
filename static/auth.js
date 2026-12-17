@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 let mode = 'login';
+const passwordRule = '密码须为 8–128 位，包含英文字母和数字';
 
 function showError(message) {
   $('authError').textContent = message;
@@ -13,6 +14,7 @@ function switchMode(next) {
   });
   $('registerFields').classList.toggle('hidden', mode !== 'register');
   $('submitAuth').textContent = mode === 'login' ? '登录' : '创建账号';
+  $('password').placeholder = mode === 'login' ? '请输入密码' : passwordRule;
   $('password').autocomplete = mode === 'login' ? 'current-password' : 'new-password';
   $('switchHint').innerHTML = mode === 'login'
     ? '还没有账号？<button data-switch="register">立即注册</button>'
@@ -29,7 +31,7 @@ function validationError(result, status) {
     const field = result.detail[0]?.loc?.at(-1);
     const messages = {
       username: '用户名须为 3–32 位英文字母、数字、下划线或连字符',
-      password: '密码须为 6–128 位',
+      password: mode === 'register' ? passwordRule : '请输入密码',
       display_name: '姓名不能为空，且不能超过 60 个字符',
       role: '请选择注册身份',
       locale: '语言设置无效，请刷新页面重试',
@@ -56,8 +58,9 @@ $('authForm').addEventListener('submit', async event => {
     if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
       return showError('用户名须为 3–32 位英文字母、数字、下划线或连字符');
     }
-    if (password.length < 6 || password.length > 128) {
-      return showError('密码须为 6–128 位');
+    const length = Array.from(password).length;
+    if (length < 8 || length > 128 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+      return showError(passwordRule);
     }
   }
 
