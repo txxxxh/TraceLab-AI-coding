@@ -36,7 +36,7 @@ def test_csrf_rejects_authenticated_mutation_without_token(candidate_client, iso
     assert "安全校验" in response.json()["detail"]
 
 
-def test_lifecycle_and_events(candidate_client):
+def test_lifecycle_and_events(candidate_client, examiner_client):
     client = candidate_client["client"]
     data = client.post("/api/sessions").json()
     sid = data["id"]
@@ -50,6 +50,8 @@ def test_lifecycle_and_events(candidate_client):
     assert test_result["status"] in ("structural", "failed", "passed", "runner_error")
     submitted = client.post(f"/api/sessions/{sid}/submit").json()
     assert submitted["status"] == "submitted"
+    assert set(submitted) == {"status", "score", "final"}
+    submitted = examiner_client["client"].get(f"/api/sessions/{sid}").json()
     assert submitted["audit_integrity"] is True
     assert submitted["submission_integrity"] is True
     assert submitted["submission"]["score"]["quality"] is None

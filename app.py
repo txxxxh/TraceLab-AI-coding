@@ -678,13 +678,28 @@ def require_role(request, role):
     return user
 
 
-def authorize_session(request, sid, examiner_read=False):
+def exam_grant(request, sid):
+    login = request.cookies.get(AUTH_COOKIE, "")
+    return hmac.new(APP_SECRET, f"exam:{sid}:{login}".encode(), hashlib.sha256).hexdigest()
+
+
+def authorize_session(request, sid, examiner_read=False, *, allow_result=False):
     user = current_user(request)
     row = row_or_404(sid)
     if user["role"] == "examiner" and examiner_read and not row["is_mock"]:
         return row, user
     if user["role"] != "candidate" or row["user_id"] != user["id"]:
         raise HTTPException(403, "你无权访问该考试记录")
+    if not row["is_mock"]:
+        if row["status"] == "active" and remaining_seconds(row) <= 0:
+            row = enforce_deadline(sid)
+        if row["status"] == "submitted":
+            if not allow_result:
+                raise HTTPException(409, "已交卷，仅可查看分数")
+        elif row["exam_template_id"] and not hmac.compare_digest(
+            request.cookies.get(f"exam_{sid}", "").encode(), exam_grant(request, sid).encode()
+        ):
+            raise HTTPException(403, "请重新输入考试码")
     return row, user
 
 
@@ -796,7 +811,10 @@ def row_or_404(sid):
 
 
 def parse_time(value):
-    return datetime.fromisoformat(value) if value else None
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def remaining_seconds(r):
@@ -855,8 +873,10 @@ def timeline(sid):
     return [{"id": r["id"], "at": r["at"], "type": r["type"], "detail": json.loads(r["detail"])} for r in rows]
 
 
-def session_view(sid):
+def session_view(sid, *, candidate=False):
     r = enforce_deadline(sid)
+    if candidate and not r["is_mock"] and r["status"] == "submitted":
+        return candidate_result(r)
     task = task_for(r["task_id"], r["task_version"])
     files = json.loads(r["files"])
     edits = []
@@ -962,6 +982,7 @@ class ExamControl(BaseModel):
 
 
 class JoinExam(BaseModel):
+    schedule_id: str | None = Field(default=None, max_length=64)
     exam_code: str = Field(min_length=4, max_length=12)
     candidate_name: str | None = Field(default=None, max_length=60)
 
@@ -1154,7 +1175,7 @@ def catalog_view(task):
 
 @app.get("/api/tasks")
 def tasks(request: Request, role: str | None = None, level: str | None = None, type: str | None = None):
-    current_user(request)
+    user = current_user(request)
     result = task_catalog()
     if role:
         result = [t for t in result if t["role"] == role]
@@ -1162,6 +1183,8 @@ def tasks(request: Request, role: str | None = None, level: str | None = None, t
         result = [t for t in result if t["level"] == level]
     if type:
         result = [t for t in result if t["type"] == type]
+    if user["role"] == "candidate":
+        return [{key: t[key] for key in ("id", "role", "level", "type", "version", "runtime", "image") if key in t} for t in result]
     return [catalog_view(t) for t in result]
 
 
@@ -1245,18 +1268,96 @@ def candidate_records(request: Request):
             for user in users]
 
 
+def entry_state(template, current):
+    if template["revoked_at"]:
+        return "revoked"
+    if template["valid_until"] and current >= parse_time(template["valid_until"]):
+        return "expired"
+    if template["valid_from"] and current < parse_time(template["valid_from"]):
+        return "upcoming"
+    return "available"
+
+
+def check_entry(template, uid):
+    if not template:
+        raise HTTPException(404, "考试码不存在，请联系考官确认")
+    assigned = json.loads(template["assigned_user_ids"] or "[]")
+    if assigned and uid not in assigned:
+        raise HTTPException(403, "你不在该考试的指定考生名单中")
+    state = entry_state(template, datetime.now(timezone.utc))
+    if state == "upcoming":
+        raise HTTPException(403, "考试尚未到可进入时间")
+    if state in ("revoked", "expired"):
+        raise HTTPException(410, "该考试码已被撤销" if state == "revoked" else "考试码已过期")
+
+
 @app.get("/api/my/exams")
 def my_exams(request: Request):
-    user = require_role(request, "candidate")
+    uid = require_role(request, "candidate")["id"]
     with db() as conn:
-        rows = conn.execute("""SELECT id,task_id,task_version,exam_code,status,created_at,joined_at,submission
-            FROM sessions WHERE is_mock=0 AND user_id=? ORDER BY created_at DESC""", (user["id"],)).fetchall()
-    return [{"id": r["id"], "exam_code": r["exam_code"], "status": r["status"],
-             "created_at": r["created_at"], "started_at": r["joined_at"],
-             "submitted_at": json.loads(r["submission"])["at"] if r["submission"] else None,
-             "task_title": task_for(r["task_id"], r["task_version"])["title"],
-             "task_role": task_for(r["task_id"], r["task_version"])["role"]}
-            for r in rows]
+        rows = conn.execute("""SELECT id, status, created_at, joined_at, exam_template_id,
+            duration_minutes, valid_from, valid_until, revoked_at, assigned_user_ids,
+            max_attempts, deadline_at FROM sessions
+            WHERE is_mock=0 AND (status='waiting' OR user_id=?) ORDER BY created_at,id""", (uid,)).fetchall()
+    templates = {r["id"]: r for r in rows if r["status"] == "waiting"}
+    attempts = {}
+    items = []
+    current = datetime.now(timezone.utc)
+
+    def add(row, template, state, number):
+        items.append({"id": row["id"], "exam_id": template["id"], "status": state,
+                      "created_at": row["created_at"], "started_at": row["joined_at"],
+                      "valid_from": template["valid_from"], "valid_until": template["valid_until"],
+                      "duration_minutes": row["duration_minutes"], "attempt": number,
+                      "deadline_at": row["deadline_at"] if state == "active" else None})
+
+    for row in rows:
+        state = row["status"]
+        if state == "waiting":
+            continue
+        tid = row["exam_template_id"] or row["id"]
+        template = templates.get(tid, row)
+        attempts[tid] = attempts.get(tid, 0) + 1
+        if state == "active" and remaining_seconds(row) <= 0:
+            state = enforce_deadline(row["id"])["status"]
+        if state != "submitted":
+            window = entry_state(template, current)
+            if window != "available":
+                state = window
+            elif tid not in templates:
+                state = "standalone"
+        add(row, template, state, attempts[tid])
+    for tid, template in templates.items():
+        assigned = json.loads(template["assigned_user_ids"] or "[]")
+        used = attempts.get(tid, 0)
+        if uid not in assigned and (assigned or not used):
+            continue
+        if used < template["max_attempts"]:
+            add(template, template, entry_state(template, current), used + 1)
+    return sorted(items, key=lambda x: x["created_at"], reverse=True)
+
+
+def candidate_result(row):
+    submission = json.loads(row["submission"])
+    auto = submission["score"]["auto_subtotal"]
+    manual = json.loads(row["manual_grade"]) if row["manual_grade"] else None
+    return {"status": "submitted", "score": round(auto + manual["quality"], 1) if manual else auto,
+            "final": manual is not None}
+
+
+@app.get("/api/my/exams/{sid}/score")
+def my_score(sid: str, request: Request):
+    row, _ = authorize_session(request, sid, allow_result=True)
+    if row["is_mock"] or row["status"] != "submitted":
+        raise HTTPException(409, "该场考试暂无成绩")
+    return candidate_result(row)
+
+
+@app.post("/api/my/exams/{sid}/leave")
+def leave_exam(sid: str, request: Request, response: Response):
+    authorize_session(request, sid, allow_result=True)
+    response.delete_cookie(f"exam_{sid}", path="/")
+    return {"ok": True}
 
 
 def new_exam_code(conn):
@@ -1310,18 +1411,7 @@ def preview_exam(exam_code: str, request: Request):
             "WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1",
             (code,),
         ).fetchone()
-    if not r:
-        raise HTTPException(404, "考试码不存在，请联系考官确认")
-    if r["revoked_at"]:
-        raise HTTPException(410, "该考试码已被撤销")
-    current = datetime.now(timezone.utc)
-    if parse_time(r["valid_from"]) and current < parse_time(r["valid_from"]):
-        raise HTTPException(403, "考试尚未到可进入时间")
-    if parse_time(r["valid_until"]) and current > parse_time(r["valid_until"]):
-        raise HTTPException(410, "考试码已过期")
-    assigned = json.loads(r["assigned_user_ids"] or "[]")
-    if assigned and user["id"] not in assigned:
-        raise HTTPException(403, "你不在该考试的指定考生名单中")
+    check_entry(r, user["id"])
     with db() as conn:
         attempts = conn.execute("SELECT COUNT(*) AS count FROM sessions WHERE exam_template_id=? AND user_id=?",
                                 (r["id"], user["id"])).fetchone()["count"]
@@ -1331,50 +1421,60 @@ def preview_exam(exam_code: str, request: Request):
     return {
         "exam_code": code,
         "pending_count": 1,
-        "task": public_task(task),
+        "task": {"role": task["role"]},
         "duration_minutes": r["duration_minutes"],
         "ai_limit": r["ai_limit"],
     }
 
 
 @app.post("/api/exams/join")
-def join_exam(data: JoinExam, request: Request):
+def join_exam(data: JoinExam, request: Request, response: Response):
     user = require_role(request, "candidate")
     code = data.exam_code.strip().upper()
     name = user["display_name"]
+
+    def enter(sid):
+        response.set_cookie(f"exam_{sid}", exam_grant(request, sid), httponly=True,
+                            secure=AUTH_SECURE_COOKIE, samesite="strict")
+        return session_view(sid, candidate=True)
+
     with db() as conn:
-        r = conn.execute("SELECT * FROM sessions WHERE exam_code=? AND status='waiting' ORDER BY created_at LIMIT 1", (code,)).fetchone()
-        if not r:
-            raise HTTPException(404, "考试码不存在，请联系考官确认")
-        if r["revoked_at"]:
-            raise HTTPException(410, "该考试码已被撤销")
-        current = datetime.now(timezone.utc)
-        if parse_time(r["valid_from"]) and current < parse_time(r["valid_from"]):
-            raise HTTPException(403, "考试尚未到可进入时间")
-        if parse_time(r["valid_until"]) and current > parse_time(r["valid_until"]):
-            raise HTTPException(410, "考试码已过期")
-        assigned = json.loads(r["assigned_user_ids"] or "[]")
-        if assigned and user["id"] not in assigned:
-            raise HTTPException(403, "你不在该考试的指定考生名单中")
-        attempts = conn.execute("SELECT COUNT(*) AS count FROM sessions WHERE exam_template_id=? AND user_id=?",
-                                (r["id"], user["id"])).fetchone()["count"]
-        if attempts >= r["max_attempts"]:
-            raise HTTPException(409, "已达到该考试的最大参加次数")
-        task = task_for(r["task_id"], r["task_version"])
-        started_at = now()
-        deadline_at = (datetime.now(timezone.utc) + timedelta(minutes=r["duration_minutes"])).isoformat(timespec="seconds")
-        sid = str(uuid.uuid4())
-        conn.execute("""INSERT INTO sessions
-            (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
-             exam_code,duration_minutes,ai_limit,joined_at,user_id,created_by_user_id,exam_template_id,deadline_at,task_version)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
-             name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at,
-             user["id"], r["created_by_user_id"], r["id"], deadline_at, r["task_version"]))
-        event(conn, sid, "exam_started", {"title": task["title"], "candidate_name": name,
-                                           "exam_template_id": r["id"]})
-    init_session_repo(sid, json.loads(r["files"]))
-    return session_view(sid)
+        if not USING_POSTGRES:
+            conn.execute("BEGIN IMMEDIATE")
+        lock = " FOR UPDATE" if USING_POSTGRES else ""
+        r = conn.execute("SELECT * FROM sessions WHERE exam_code=? AND status='waiting' LIMIT 1" + lock,
+                         (code,)).fetchone()
+        check_entry(r, user["id"])
+        resuming = bool(data.schedule_id and data.schedule_id != r["id"])
+        if resuming:
+            attempt = conn.execute("""SELECT * FROM sessions WHERE id=? AND exam_template_id=?
+                AND user_id=? AND is_mock=0""", (data.schedule_id, r["id"], user["id"])).fetchone()
+            if not attempt:
+                raise HTTPException(403, "考试码与所选场次不匹配")
+            if attempt["status"] != "active" or remaining_seconds(attempt) <= 0:
+                raise HTTPException(409, "本次作答已暂停或结束")
+            sid = attempt["id"]
+        else:
+            attempts = conn.execute("SELECT COUNT(*) AS count FROM sessions WHERE exam_template_id=? AND user_id=?",
+                                    (r["id"], user["id"])).fetchone()["count"]
+            if attempts >= r["max_attempts"]:
+                raise HTTPException(409, "已达到该考试的最大参加次数")
+            task = task_for(r["task_id"], r["task_version"])
+            started_at = now()
+            deadline_at = (datetime.now(timezone.utc) + timedelta(minutes=r["duration_minutes"])).isoformat(timespec="seconds")
+            sid = str(uuid.uuid4())
+            conn.execute("""INSERT INTO sessions
+                (id,task_id,created_at,status,files,notes,last_result,submission,candidate_name,
+                 exam_code,duration_minutes,ai_limit,joined_at,user_id,created_by_user_id,exam_template_id,deadline_at,task_version)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, r["task_id"], started_at, "active", r["files"], "", None, None,
+                 name, r["exam_code"], r["duration_minutes"], r["ai_limit"], started_at,
+                 user["id"], r["created_by_user_id"], r["id"], deadline_at, r["task_version"]))
+            event(conn, sid, "exam_started", {"title": task["title"], "candidate_name": name,
+                                               "exam_template_id": r["id"]})
+    if not resuming:
+        init_session_repo(sid, json.loads(r["files"]))
+    return enter(sid)
 
 
 @app.post("/api/sessions")
@@ -1412,8 +1512,8 @@ def start_individual_session(user, task, *, mock):
 
 @app.get("/api/sessions/{sid}")
 def read_session(sid: str, request: Request):
-    authorize_session(request, sid, examiner_read=True)
-    return session_view(sid)
+    _, user = authorize_session(request, sid, examiner_read=True, allow_result=True)
+    return session_view(sid, candidate=user["role"] == "candidate")
 
 
 @app.post("/api/exams/{sid}/control")
@@ -2356,11 +2456,10 @@ def score_session(events, result, notes, task):
 
 @app.post("/api/sessions/{sid}/submit")
 def submit(sid: str, request: Request):
-    r, _ = authorize_session(request, sid)
-    if r["status"] == "submitted":
-        return session_view(sid)
-    finalize_submission(sid)
-    return session_view(sid)
+    r, _ = authorize_session(request, sid, allow_result=True)
+    if r["status"] != "submitted":
+        finalize_submission(sid)
+    return session_view(sid, candidate=True)
 
 
 class ManualGrade(BaseModel):

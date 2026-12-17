@@ -4,3 +4,11 @@
 .version-dialog{width:min(980px,calc(100vw - 30px))}.version-layout{display:grid;grid-template-columns:280px 1fr;min-height:420px;margin-top:16px;border:1px solid #e2e6ec}.version-list{border-right:1px solid #e2e6ec;overflow:auto;max-height:55vh}.version-item{display:block;width:100%;border:0;border-bottom:1px solid #edf0f3;background:#fff;text-align:left;padding:12px;cursor:pointer}.version-item:hover,.version-item.active{background:#eff6ff}.version-item strong,.version-item span,.version-item time{display:block}.version-item span,.version-item time{font-size:11px;color:#697386;margin-top:3px}.version-code{margin:0;padding:16px;overflow:auto;max-height:55vh;background:#1e1e1e;color:#d4d4d4;font:12px/1.55 ui-monospace,monospace}.version-empty{padding:24px;color:#7b8494;text-align:center}@media(max-width:700px){.version-layout{grid-template-columns:1fr}.version-list{border-right:0;max-height:180px}.version-code{max-height:42vh}}
 .locale-select{height:32px;border:1px solid #d7dce4;border-radius:6px;background:#fff;color:#465166;padding:0 8px}.locale-select.dark{background:#252526;border-color:#4a4a4a;color:#ddd}.auth-locale{position:fixed;right:24px;top:22px}
 .integrity-warning{margin-bottom:12px;padding:12px 14px;border:1px solid #e5484d;background:#3b2022;color:#ffb4b4;border-radius:4px;font-weight:600}
+#historyFilters,#scheduleChoice{display:flex;gap:8px;align-items:center;margin:14px 0;flex-wrap:wrap}
+#historyFilters button,.history-row button,#cancelChoice{border:1px solid #d7dce4;border-radius:7px;background:white;color:#344054;padding:7px 10px;cursor:pointer;font:inherit;font-size:13px}
+#historyFilters button[aria-pressed=true],.history-row button:hover{background:#1f2937;color:white;border-color:#1f2937}
+#scheduleChoice{font-size:13px;justify-content:space-between}
+.history-row>div:last-child{flex-shrink:0;align-items:flex-end}
+.history-status.expired,.history-status.revoked{color:#667085}
+.exam-score{font-size:18px;font-weight:600}
+@media(max-width:700px){.history-row>div:last-child{align-items:flex-start}}
