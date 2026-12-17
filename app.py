@@ -934,7 +934,15 @@ def finalize_submission(sid, automatic=False, reason=None):
         return
     events = timeline(sid)
     result = json.loads(r["last_result"]) if r["last_result"] else None
-    score = score_session(events, result, r["notes"], task_for(r["task_id"], r["task_version"]))
+    task = task_for(r["task_id"], r["task_version"])
+    benchmark = None
+    if (task.get("training_target") or {}).get("metric") == "benchmark_score":
+        with db() as conn:
+            benchmark = conn.execute("""SELECT id,evaluation FROM training_jobs
+                WHERE session_id=? AND revision=? AND state='completed'
+                ORDER BY finished_at DESC,created_at DESC,id DESC LIMIT 1""",
+                (sid, r["revision"])).fetchone()
+    score = score_session(events, result, r["notes"], task, benchmark)
     submission = {"at": now(), "score": score, "automatic": automatic, "reason": reason}
     signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
@@ -2466,7 +2474,7 @@ def sign_payload(obj):
     return signed, hmac.new(APP_SECRET, signed.encode(), hashlib.sha256).hexdigest()
 
 
-def score_session(events, result, notes, task):
+def score_session(events, result, notes, task, benchmark=None):
     """按 评分细则设计说明.md 的细则对一场考试做自动初评。
 
     评分维度（满分 100）：
@@ -2542,17 +2550,31 @@ def score_session(events, result, notes, task):
         "validation": validation, "convergence": convergence,
         **ai_details,
     }
+    evidence = {}
+    if (task.get("training_target") or {}).get("metric") == "benchmark_score":
+        metrics = json.loads(benchmark["evaluation"] or "{}") if benchmark else {}
+        value = metrics.get("benchmark_score")
+        verified = isinstance(value, (int, float)) and 0 <= value <= 100
+        tests = round(20 * result_score / correctness_max, 1) if correctness_max == 50 else 0
+        performance = round(0.3 * value, 1) if verified else 0
+        visible_score = hidden_score = None
+        result_score, correctness_max = round(tests + performance, 1), 50
+        result_note = f"代码测试 {tests}/20 · 独立评估 {performance}/30"
+        if not verified:
+            result_note += "（提交版本无有效评估）"
+        evidence = {"benchmark": {"job_id": benchmark["id"] if benchmark else None,
+                                  "metrics": metrics, "points": performance, "tests": tests}}
     auto_subtotal = round((result_score or 0) + process_score + (agent_score or 0), 1)
     evaluated_max = correctness_max + 20 + (15 if agent_score is not None else 0)
     return {
         "result": result_score, "result_visible": visible_score, "result_hidden": hidden_score,
-        "result_note": result_note,
+        "result_note": result_note, **evidence,
         "process": process_score, "agent": agent_score,
         "quality": None, "quality_comment": None,
         "auto_subtotal": auto_subtotal, "max_auto": evaluated_max, "framework_auto_max": 85,
         "checklist": task.get("checklist", []),
         "details": details,
-        "remark": (
+        "remark": (result_note + "。仅采用提交版本最后一次成功的独立评估。过程20分、AI协作15分、工程质量15分。") if evidence else (
             "正确性：公开测试 20 分（验收基线）+ 隐藏测试 30 分（泛化与鲁棒性），由 Docker 隔离执行。"
             "过程 20 分锚定事件时序（分析→复现→修改→验证→收敛），非字数开关。"
             "AI 协作 15 分仅计真实模型调用，并要求建议后验证、结果收敛。"
