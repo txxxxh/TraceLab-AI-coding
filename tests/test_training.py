@@ -1,18 +1,11 @@
-import os
 from pathlib import Path
 import sys
-import tempfile
-
-TEMP_DIR = tempfile.TemporaryDirectory()
-os.environ["DATABASE_PATH"] = str(Path(TEMP_DIR.name) / "training-test.db")
-os.environ["LLM_API_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import app  # noqa: E402
 from workers.train_worker import docker_command, safe_snapshot_path, evaluate_job  # noqa: E402
 
 
-def account(role, username):
+def account(app, role, username):
     client = TestClient(app)
     response = client.post("/api/auth/register", json={
         "username": username, "display_name": username, "password": "secret88", "role": role,
@@ -22,11 +15,12 @@ def account(role, username):
     return client
 
 
-def test_training_job_lifecycle_and_artifact_access(monkeypatch):
+def test_training_job_lifecycle_and_artifact_access(monkeypatch, isolated_app):
+    app = isolated_app.app
     token = "training-test-token-0123456789abcdef"
     monkeypatch.setenv("TRAIN_WORKER_TOKEN", token)
-    examiner = account("examiner", "training_examiner")
-    candidate = account("candidate", "training_candidate")
+    examiner = account(app, "examiner", "training_examiner")
+    candidate = account(app, "candidate", "training_candidate")
     worker = TestClient(app)
     headers = {"Authorization": "Bearer " + token}
     exam = examiner.post("/api/exams", json={"task_id": "research-linear-training",
@@ -102,7 +96,7 @@ def test_training_job_lifecycle_and_artifact_access(monkeypatch):
     assert fifth.status_code == 200
     candidate.post(f"/api/sessions/{sid}/training/{fifth.json()['id']}/cancel")
     assert candidate.post(f"/api/sessions/{sid}/training", json={"backend": "cpu"}).status_code == 429
-    other = account("candidate", "training_other")
+    other = account(app, "candidate", "training_other")
     assert other.get(f"/api/sessions/{sid}/training").status_code == 403
 
 
@@ -185,7 +179,7 @@ def test_worker_runs_snapshot_and_uploads_outputs(monkeypatch):
     assert "model.json" in uploads and "metrics.json" in uploads
 
 
-def test_training_definition_rejects_unsafe_module():
+def test_training_definition_rejects_unsafe_module(isolated_app):
     from copy import deepcopy
     from fastapi import HTTPException
     from app import validate_task_definition

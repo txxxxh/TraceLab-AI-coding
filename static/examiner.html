@@ -40,7 +40,7 @@
         </div>
         <div id="liveTab" class="monitor-tab">
           <div class="examiner-grid">
-            <section class="card-base examiner-code-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>当前代码</h3><p id="codeFileLabel">当前代码 · 只读实时镜像</p></div></div><span id="codeSync" class="save-status">已同步</span></div><pre id="liveCode" class="live-code"></pre></section>
+            <section class="card-base examiner-code-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">{ }</span><div><h3>当前代码</h3><select id="liveFile" hidden style="max-width:280px" aria-label="选择要查看的工程文件"></select><p id="codeFileLabel">当前代码 · 只读实时镜像</p></div></div><span id="codeSync" class="save-status">已同步</span></div><pre id="liveCode" class="live-code"></pre></section>
             <section class="card-base examiner-side-card"><div class="card-head"><div class="section-heading"><span class="head-icon amber">✎</span><div><h3>分析笔记</h3><p>候选人的推理与验证记录</p></div></div></div><div id="liveNotes" class="live-notes">尚未填写分析笔记</div></section>
             <section class="card-base examiner-chat-card"><div class="card-head"><div class="section-heading"><span class="head-icon purple">✦</span><div><h3>AI 协作记录</h3><p>Prompt 与模型回复</p></div></div></div><div id="liveChat" class="examiner-chat"></div></section>
             <section class="card-base examiner-test-card"><div class="card-head"><div class="section-heading"><span class="head-icon green">▷</span><div><h3>最近测试</h3><p>隔离执行结果</p></div></div></div><div id="liveTest" class="live-test">尚未运行测试</div></section>
@@ -56,6 +56,6 @@
   <div class="dialog-overlay hidden" id="examCreatedOverlay"><div class="create-exam-dialog code-result-dialog"><span>EXAM CREATED</span><h2>考试已创建</h2><p>将下面的考试码发送给候选人：</p><strong id="createdExamCode">------</strong><small id="createdExamSummary"></small><div class="dialog-actions"><button class="action-btn secondary" id="copyExamCode">复制考试码</button><button class="action-btn primary" id="finishCreateExam">完成</button></div></div></div>
   <div class="dialog-overlay hidden" id="candidateRecordsOverlay"><div class="create-exam-dialog records-dialog"><div class="create-dialog-head"><div><span>CANDIDATE RECORDS</span><h2>考生档案</h2></div><button id="closeCandidates">✕</button></div><div id="candidateRecords" class="candidate-records"></div></div></div>
   <div id="examinerToast" class="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/examiner.js?v=20261213-1"></script>
+  <script src="/static/i18n.js?v=20261105-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/render-data.js?v=20261203-1"></script><script src="/static/examiner.js?v=20261216-6"></script>
 </body>
 </html>

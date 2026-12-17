@@ -20,7 +20,7 @@ function renderList(){
   const query=$('taskSearch').value.trim().toLocaleLowerCase();
   const visible=catalog.filter(task=>`${task.title} ${task.role} ${task.id}`.toLocaleLowerCase().includes(query));
   $('taskCount').textContent=String(catalog.length);
-  $('taskList').innerHTML=visible.length?visible.map(task=>`<button class="bank-task-item ${task.id===selected?.id&&!creating?'selected':''} ${task.active?'':'archived'}" data-id="${escapeHTML(task.id)}"><span class="bank-task-title"><strong>${escapeHTML(task.title)}</strong>${task.active?'':'<span class="bank-task-archived">已归档</span>'}</span><span class="bank-task-meta"><span>${escapeHTML(task.role)}</span><span>${escapeHTML(task.level)}</span><span class="bank-task-version">v${task.version}</span></span></button>`).join(''):'<p class="bank-empty">没有匹配的题目</p>';
+  $('taskList').innerHTML=visible.length?visible.map(task=>`<button class="bank-task-item ${task.id===selected?.id&&!creating?'selected':''} ${task.active?'':'archived'}" data-id="${escapeHTML(task.id)}"><span class="bank-task-title"><strong>${escapeHTML(task.title)}</strong>${task.active?'':'<span class="bank-task-archived">已归档</span>'}</span><span class="bank-task-meta"><span>${escapeHTML(task.role)}</span><span>${task.level==='初级'?'模拟':'正式'} · ${escapeHTML(task.level)}</span><span class="bank-task-version">v${task.version}</span></span></button>`).join(''):'<p class="bank-empty">没有匹配的题目</p>';
   $('taskList').querySelectorAll('[data-id]').forEach(button=>button.addEventListener('click',()=>selectTask(button.dataset.id)));
 }
 function renderEditor(task,isNew=false){
@@ -43,7 +43,7 @@ async function loadCatalog(selectId=null){
 function newTask(){
   if(dirty&&!confirm('放弃当前未保存的修改？'))return;
   const task={
-    id:`new-task-${Date.now().toString(36)}`,order:999,role:'后端工程师',title:'新题目',level:'初级',type:'feature',
+    id:`new-task-${Date.now().toString(36)}`,order:999,role:'后端工程师',title:'新题目',level:'中级',type:'feature',
     tags:['python'],duration_minutes:45,description:'描述题目目标和输入输出要求。',
     checklist:['完成核心实现','覆盖边界情况'],
     starter:{'README.md':'# 新题目\n\n请完成题目要求。\n','app/solution.py':'def solve(value):\n    raise NotImplementedError\n','tests/test_solution.py':'import unittest\nfrom app.solution import solve\n\nclass SolutionTest(unittest.TestCase):\n    def test_example(self):\n        self.assertEqual(solve(1), 1)\n'},
