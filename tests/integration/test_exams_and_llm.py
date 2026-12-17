@@ -72,6 +72,8 @@ def test_p0_attempt_limit_assignment_controls_and_server_auto_submit(candidate_c
         conn.execute("UPDATE sessions SET deadline_at='2000-01-01T00:00:00+00:00' WHERE id=?", (sid,))
     expired = client.get(f"/api/sessions/{sid}").json()
     assert expired["status"] == "submitted"
+    assert set(expired) == {"status", "score", "final"}
+    expired = examiner.get(f"/api/sessions/{sid}").json()
     assert expired["auto_submitted"] is True
     assert expired["submission"]["reason"] == "time_expired"
 
@@ -148,7 +150,7 @@ def test_tasks_endpoint_returns_multiple_and_no_hidden_tests(candidate_client):
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
-        assert t.get("title")
+        assert not {"title", "starter", "description", "editable"}.intersection(t)
         assert t.get("type") in ("bug-fix", "feature", "algorithm")
 
 
@@ -210,7 +212,8 @@ def test_examiner_can_version_and_archive_question_bank_tasks(candidate_client, 
         task for task in client.get("/api/tasks").json()
         if task["id"] == definition["id"]
     )
-    assert current["title"] == "Version two"
+    assert "title" not in current
+    assert next(t for t in examiner.get("/api/tasks").json() if t["id"] == definition["id"])["title"] == "Version two"
     assert current["version"] == 2
     assert "hidden_tests" not in current
 
