@@ -4,6 +4,7 @@ const passwordRule = '密码须为 8–128 位，包含英文字母和数字';
 
 function showError(message) {
   $('authError').textContent = message;
+  $('authError').classList.remove('success');
   $('authError').classList.remove('hidden');
 }
 
@@ -75,6 +76,14 @@ $('authForm').addEventListener('submit', async event => {
     let result = {};
     try { result = await response.json(); } catch (_) {}
     if (!response.ok) throw new Error(validationError(result, response.status));
+    if (result.status === 'pending') {
+      switchMode('login');
+      $('password').value = '';
+      $('authError').textContent = result.message;
+      $('authError').classList.add('success');
+      $('authError').classList.remove('hidden');
+      return;
+    }
     location.href = result.redirect;
   } catch (error) {
     showError(error instanceof TypeError ? '无法连接服务器，请稍后重试' : error.message);

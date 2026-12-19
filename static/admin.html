@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TraceLab · 管理员控制台</title>
+  <link rel="stylesheet" href="/static/admin.css?v=1" />
+</head>
+<body>
+  <header class="admin-header">
+    <a class="brand" href="/admin"><span class="brand-mark">T.</span><span>TraceLab<small>管理员控制台</small></span></a>
+    <div class="identity"><span id="adminName"></span><button id="logout" class="secondary">退出登录</button></div>
+  </header>
+  <div class="admin-layout">
+    <aside class="sidebar" aria-label="管理导航">
+      <button class="nav active" data-panel="accounts">账号管理</button>
+      <button class="nav" data-panel="audit">操作记录</button>
+      <a class="nav" href="/question-bank">题库管理 <span>↗</span></a>
+      <a class="nav" href="/examiner">考试与评分 <span>↗</span></a>
+      <button class="nav" id="backupAction">创建数据库备份</button>
+    </aside>
+    <main>
+      <section id="accountsPanel">
+        <div class="page-heading"><div><h1>账号管理</h1><p>审批考官注册、分配角色和权限，管理账号状态。</p></div><button id="refresh" class="secondary">刷新</button></div>
+        <div class="stats">
+          <button data-filter-role="all" data-filter-status="all"><span>全部账号</span><strong id="totalCount">—</strong></button>
+          <button data-filter-role="examiner" data-filter-status="pending"><span>待审批考官</span><strong class="pending" id="pendingCount">—</strong></button>
+          <button data-filter-role="candidate" data-filter-status="all"><span>考生</span><strong id="candidateCount">—</strong></button>
+          <button data-filter-role="examiner" data-filter-status="all"><span>考官</span><strong id="examinerCount">—</strong></button>
+        </div>
+        <section class="panel">
+          <div class="filters"><label class="search-label">搜索账号<input id="search" type="search" placeholder="姓名或用户名" /></label>
+            <label>角色<select id="roleFilter"><option value="all">全部角色</option><option value="candidate">考生</option><option value="examiner">考官</option><option value="admin">管理员</option></select></label>
+            <label>状态<select id="statusFilter"><option value="all">全部状态</option><option value="active">已启用</option><option value="pending">待审批</option><option value="rejected">已拒绝</option><option value="disabled">已停用</option></select></label>
+          </div>
+          <div class="table-scroll"><table><thead><tr><th>账号</th><th>角色</th><th>状态</th><th>权限</th><th>注册时间</th><th>操作</th></tr></thead><tbody id="accountRows"></tbody></table></div>
+          <p class="empty" id="accountEmpty" hidden>当前没有匹配的账号。</p>
+        </section>
+      </section>
+      <section id="auditPanel" hidden>
+        <div class="page-heading"><div><h1>操作记录</h1><p>查看最近的账号审批、权限变更和密码重置记录。</p></div><button id="refreshAudit" class="secondary">刷新</button></div>
+        <div class="panel table-scroll"><table><thead><tr><th>时间</th><th>操作者</th><th>目标账号</th><th>操作</th><th>详情</th></tr></thead><tbody id="auditRows"></tbody></table><p class="empty" id="auditEmpty" hidden>暂无操作记录。</p></div>
+      </section>
+      <p id="message" class="message" role="status" hidden></p>
+    </main>
+  </div>
+  <dialog id="editDialog" aria-labelledby="editTitle">
+    <form id="editForm">
+      <div class="dialog-heading"><div><h2 id="editTitle">编辑账号</h2><p id="editAccount"></p></div><button type="button" class="secondary" id="closeEdit">关闭</button></div>
+      <label class="field">账号角色<select id="editRole"><option value="candidate">考生</option><option value="examiner">考官</option><option value="admin">管理员</option></select></label>
+      <label class="field">账号状态<select id="editStatus"><option value="active">已启用／通过审批</option><option value="pending">待审批</option><option value="rejected">已拒绝</option><option value="disabled">已停用</option></select></label>
+      <fieldset id="permissionEditor"><legend>考官权限</legend><div id="permissionChecks"></div></fieldset>
+      <p id="editError" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="secondary" id="cancelEdit">取消</button><button type="submit" class="primary">保存变更</button></div>
+    </form>
+  </dialog>
+  <dialog id="passwordDialog" aria-labelledby="passwordTitle">
+    <form id="passwordForm"><div class="dialog-heading"><div><h2 id="passwordTitle">重置密码</h2><p id="passwordAccount"></p></div><button type="button" class="secondary" id="closePassword">关闭</button></div>
+      <label class="field">新密码<input id="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required /></label><p class="note">8–128 位，包含英文字母和数字。重置后，此账号的现有登录会话将失效。</p>
+      <p id="passwordError" class="form-error" role="alert" hidden></p><div class="dialog-actions"><button type="submit" class="primary">重置密码</button></div>
+    </form>
+  </dialog>
+  <script src="/static/lib/utils.js?v=20261203-1"></script>
+  <script src="/static/admin.js?v=1"></script>
+</body>
+</html>
