@@ -1535,7 +1535,7 @@ def list_sessions(request: Request):
 
 @app.get("/api/candidates")
 def candidate_records(request: Request):
-    require_permission(request, "view_candidates", "manage_exams")
+    require_permission(request, "view_candidates")
     with db() as conn:
         users = conn.execute("SELECT id,username,display_name,created_at,status FROM users WHERE role='candidate' ORDER BY created_at DESC").fetchall()
         rows = conn.execute("""SELECT id,user_id,task_id,task_version,exam_code,status,created_at,joined_at,submission
@@ -1552,6 +1552,16 @@ def candidate_records(request: Request):
     return [{**dict(user), "attended": bool(by_user.get(user["id"])),
              "exam_count": len(by_user.get(user["id"], [])), "exams": by_user.get(user["id"], [])}
             for user in users]
+
+
+@app.get("/api/candidates/eligible")
+def eligible_candidates(request: Request):
+    """Minimal candidate identity data for assigning a newly created exam."""
+    require_permission(request, "manage_exams")
+    with db() as conn:
+        rows = conn.execute("""SELECT id,username,display_name FROM users
+            WHERE role='candidate' AND status='active' ORDER BY display_name,username""").fetchall()
+    return [dict(row) for row in rows]
 
 
 def entry_state(template, current):

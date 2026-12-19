@@ -41,6 +41,9 @@ def test_examiner_approval_and_role_permissions(isolated_app, admin_client, cand
     assert login(client, account).status_code == 200
     assert client.get("/api/admin/tasks").status_code == 403
     assert client.get("/api/sessions").status_code == 200
+    assert client.get("/api/candidates").status_code == 403
+    eligible = client.get("/api/candidates/eligible")
+    assert eligible.status_code == 200 and all(set(row) == {"id", "username", "display_name"} for row in eligible.json())
 
 
 def test_admin_account_management_and_audit(isolated_app, admin_client):
