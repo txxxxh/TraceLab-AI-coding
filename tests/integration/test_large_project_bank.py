@@ -3,7 +3,7 @@ import re
 import pytest
 
 
-@pytest.mark.parametrize("slug,vendor", [("tinydb", "tinydb")])
+@pytest.mark.parametrize("slug,vendor", [("tinydb", "tinydb"), ("click", "click")])
 def test_large_project_snapshot(slug, vendor, isolated_app, examiner_client, candidate_client):
     task = isolated_app.task_for("engineering-" + slug)
     isolated_app.validate_task_definition(task)
