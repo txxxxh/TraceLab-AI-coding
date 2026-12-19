@@ -425,7 +425,7 @@ def test_qwen_range_index_paths_and_repeated_reads(monkeypatch, isolated_app, tm
     for name, content in TASK["starter"].items():
         target = tmp_path / name
         target.parent.mkdir(exist_ok=True, parents=True)
-        target.write_text(content)
+        target.write_text(content, encoding="utf-8")
     monkeypatch.setattr(app, "agent_mode", lambda: "live")
     args = {"path": "repo/TDB-main/replay.h"}
 

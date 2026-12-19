@@ -94,5 +94,21 @@
     return `<div class="examiner-report">${warning}<div class="report-summary card-base"><div><div class="score-big">${total === null ? '—' : total}<small> / ${totalMax}</small></div><div class="score-caption">${integrity ? '完整性校验通过' : '完整性异常'}</div></div><div><h2>${escapeHTML(session.candidate_name)} · 已提交</h2><p>${score.result_note ? escapeHTML(score.result_note) + '。' : ''}提交时间 ${formatTime(session.submission.at)}。</p></div></div><div class="report-grid">${items.map(([name, value, max, sub]) => `<div class="score-card card-base"><small>${name}<em>${sub}</em></small><h3>${formatScore(value)}<span> / ${max}</span></h3><div class="score-track"><div class="score-fill" style="width:${scorePercent(value, max)}%"></div></div></div>`).join('')}</div><div class="rubric-card card-base"><h3>评分依据 · 题目踩分点</h3><div class="preview-chips">${checklist}</div><p class="rubric-note">${escapeHTML(score.remark)}</p></div>${gradeForm}</div>`;
   }
 
-  return { eventInfo, statusText, detailStatusText, formatScore, scorePercent, renderChat, renderTimeline, renderDiff, renderReport };
+  function parseQualityScore(rawValue) {
+    const raw = String(rawValue ?? '').trim();
+    if (!raw) return null;
+    const score = Number(raw);
+    if (!Number.isInteger(score) || score < 0 || score > 15) return null;
+    return score;
+  }
+
+  function shouldUpdateReport(state) {
+    if (state.force) return true;
+    if (state.prevSessionId !== state.nextSessionId) return true;
+    if (state.prevHtml === state.nextHtml) return false;
+    if (state.editing) return false;
+    return true;
+  }
+
+  return { eventInfo, statusText, detailStatusText, formatScore, scorePercent, renderChat, renderTimeline, renderDiff, renderReport, parseQualityScore, shouldUpdateReport };
 });

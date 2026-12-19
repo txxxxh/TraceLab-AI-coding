@@ -10,6 +10,8 @@ import {
   renderTimeline,
   renderDiff,
   renderReport,
+  parseQualityScore,
+  shouldUpdateReport,
 } from '../../static/lib/render-data.mjs';
 
 test('eventInfo formats known event types', () => {
@@ -168,4 +170,40 @@ test('renderReport omits warning when integrity passes', () => {
 
 test('eventInfo distinguishes a version restore from an edit', () => {
   assert.equal(eventInfo({ type: 'code_edited', detail: { restored: true } })[0], '代码已回退');
+});
+
+test('parseQualityScore accepts 0..15 integers and rejects empty or out-of-range inputs', () => {
+  assert.equal(parseQualityScore('0'), 0);
+  assert.equal(parseQualityScore('8'), 8);
+  assert.equal(parseQualityScore(' 15 '), 15);
+  assert.equal(parseQualityScore(''), null);
+  assert.equal(parseQualityScore('   '), null);
+  assert.equal(parseQualityScore(null), null);
+  assert.equal(parseQualityScore('-1'), null);
+  assert.equal(parseQualityScore('16'), null);
+  assert.equal(parseQualityScore('7.5'), null);
+  assert.equal(parseQualityScore('abc'), null);
+});
+
+test('shouldUpdateReport avoids wiping grade inputs during polling while allowing session switch and saves', () => {
+  assert.equal(
+    shouldUpdateReport({ prevSessionId: 's1', nextSessionId: 's1', prevHtml: '<div>a</div>', nextHtml: '<div>a</div>', editing: false, force: false }),
+    false,
+  );
+  assert.equal(
+    shouldUpdateReport({ prevSessionId: 's1', nextSessionId: 's1', prevHtml: '<div>a</div>', nextHtml: '<div>b</div>', editing: true, force: false }),
+    false,
+  );
+  assert.equal(
+    shouldUpdateReport({ prevSessionId: 's1', nextSessionId: 's1', prevHtml: '<div>a</div>', nextHtml: '<div>b</div>', editing: false, force: false }),
+    true,
+  );
+  assert.equal(
+    shouldUpdateReport({ prevSessionId: 's1', nextSessionId: 's1', prevHtml: '<div>a</div>', nextHtml: '<div>a</div>', editing: true, force: true }),
+    true,
+  );
+  assert.equal(
+    shouldUpdateReport({ prevSessionId: 's1', nextSessionId: 's2', prevHtml: '<div>a</div>', nextHtml: '<div>a</div>', editing: true, force: false }),
+    true,
+  );
 });
