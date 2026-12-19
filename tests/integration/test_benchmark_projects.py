@@ -1,8 +1,9 @@
 import json
+import re
 import pytest
 
 
-@pytest.mark.parametrize("slug", ["factor", "retrieval", "stock"])
+@pytest.mark.parametrize("slug", ["factor", "retrieval", "stock", "scheduler"])
 def test_project_submission(slug, isolated_app, candidate_client, examiner_client, tmp_path, monkeypatch):
     server = isolated_app
     examiner, candidate = examiner_client["client"], candidate_client["client"]
@@ -12,6 +13,11 @@ def test_project_submission(slug, isolated_app, candidate_client, examiner_clien
     session = candidate.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()
     assert "training_evaluator" not in session["task"]
     assert len(session["files"]["README.md"]) > 3000
+    assert "大型工程" in session["task"]["title"]
+    assert "大型工程" in session["task"]["tags"]
+    docs = [source for path, source in session["files"].items() if path.startswith("docs/")]
+    assert len(docs) >= 3
+    assert sum(len(re.findall(r"[\u4e00-\u9fff]", doc)) for doc in docs) >= 4000
     for path, source in session["files"].items():
         if path.endswith(".py"):
             compile(source, path, "exec")
