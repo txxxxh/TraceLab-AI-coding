@@ -1205,7 +1205,11 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/auth/me")
 def me(request: Request):
-    return public_user(current_user(request))
+    from ssh_pool import permitted
+    user = public_user(current_user(request))
+    if permitted(user):
+        user["ssh_admin"] = True
+    return user
 
 
 @app.put("/api/auth/locale")

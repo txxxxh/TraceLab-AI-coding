@@ -627,12 +627,17 @@ function renderTraining(){
   const selected=select.value;
   const available=trainingState?.available_backends||[];
   select.innerHTML=config.backends.map(backend=>`<option value="${backend}">${backend.toUpperCase()}${available.includes(backend)?' · 在线':' · 离线'}</option>`).join('');
-  if(config.backends.includes(selected))select.value=selected;
+  const nodes=trainingState?.ssh_nodes||[];
+  for(const node of nodes)select.add(new Option(`${node.backend.toUpperCase()} · SSH · ${node.alias}`,node.id));
+  if(selected.startsWith('ssh-')&&!nodes.some(n=>n.id===selected)){
+    select.add(new Option('SSH · 已离线',selected));
+  }
+  if(selected)select.value=selected;
   const job=trainingState?.jobs?.[0];
   const active=job&&['queued','running'].includes(job.state);
   const labels={queued:'排队中',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已取消',timeout:'超时'};
-  $('trainState').textContent=job?`${labels[job.state]||job.state} · ${job.backend.toUpperCase()} · 代码版本 ${job.revision}`:`尚未运行 · 最多 ${config.max_runs} 次`;
-  $('trainStartBtn').disabled=!session||session.status!=='active'||timeIsUp()||active||!available.includes(select.value);
+  $('trainState').textContent=job?`${labels[job.state]||job.state} · ${job.backend.toUpperCase()}${job.ssh_alias?' · SSH '+job.ssh_alias:''} · 代码版本 ${job.revision}`:`尚未运行 · 最多 ${config.max_runs} 次`;
+  $('trainStartBtn').disabled=!session||session.status!=='active'||timeIsUp()||active||!(available.includes(select.value)||nodes.some(n=>n.id===select.value));
   $('trainCancelBtn').classList.toggle('hidden',!active);
   $('trainCancelBtn').disabled=Boolean(job?.cancel_requested);
   $('trainLogs').textContent=job?.logs||job?.error||'';
@@ -650,8 +655,12 @@ async function refreshTraining(){
 async function startTraining(){
   if(!session?.task?.training)return;
   const button=$('trainStartBtn');button.disabled=true;
-  try{await flushAll();const backend=$('trainBackend').value;
-    await api(`/sessions/${session.id}/training`,{method:'POST',body:JSON.stringify({backend})});
+  try{
+    const choice=$('trainBackend').value;
+    const node=trainingState?.ssh_nodes?.find(n=>n.id===choice);
+    const payload=node?{backend:node.backend,ssh_node:node.id}:{backend:choice};
+    await flushAll();
+    await api(`/sessions/${session.id}/training`,{method:'POST',body:JSON.stringify(payload)});
     await refreshTraining();notify('训练任务已提交');
   }catch(e){notify('训练启动失败：'+e.message);renderTraining();}
 }

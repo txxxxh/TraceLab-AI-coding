@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SSH 算力管理 · TraceLab</title>
+  <link rel="stylesheet" href="/static/ssh.css">
+  <script defer src="/static/lib/utils.js"></script>
+  <script defer src="/static/ssh.js"></script>
+</head>
+<body>
+<header><a href="/examiner">← 考官工作台</a><strong>TraceLab</strong></header>
+<main>
+  <h1>SSH 算力管理</h1>
+  <p>连接受信任的 Linux 主机。连接期间，考生可以选择节点并将考试代码发送到该主机。</p>
+  <div class="columns">
+    <section>
+      <h2>添加节点</h2>
+      <form id="connect" method="post" action="/api/admin/ssh" autocomplete="off">
+        <label>节点名称 · 对考生可见<input required name="alias" placeholder="lab-gpu-01" pattern="[a-zA-Z0-9_\-]{1,32}" maxlength="32"></label>
+        <div class="row">
+          <label>主机地址<input required name="host" placeholder="gpu.example.org" maxlength="253"></label>
+          <label>端口<input required name="port" type="number" min="1" max="65535" value="22"></label>
+        </div>
+        <label>主机公钥指纹<input required name="fingerprint" placeholder="SHA256:…" spellcheck="false"></label>
+        <small>从服务商控制台或可信管理员处核实指纹。指纹不符时不会发送登录凭据。</small>
+        <div class="row">
+          <label>SSH 用户名<input required name="username" placeholder="trainer"></label>
+          <label>认证方式<select id="auth"><option value="key">私钥</option><option value="password">密码</option></select></label>
+        </div>
+        <label id="keyRow">私钥文件 · Ed25519 / RSA / ECDSA<input type="file" id="key" required></label>
+        <label><span id="passwordTitle">私钥口令 · 可选</span><input type="password" name="password" autocomplete="new-password"></label>
+        <div class="row">
+          <label>训练后端<select name="backend"><option value="gpu">GPU</option><option value="cpu">CPU</option></select></label>
+          <label>显卡编号<input name="device" type="number" value="0" min="0" max="255" required></label>
+        </div>
+        <label>远端 Docker 镜像<input name="image" required value="pytorch/pytorch:2.6.0-cuda12.6-cudnn9-runtime"></label>
+        <details id="qwen">
+          <summary>启用 Qwen 微调题</summary>
+          <label>远端资源根目录<input name="qwen_root" placeholder="/srv/tracelab/llm"></label>
+          <label>微调镜像<input name="qwen_image" value="tracelab-qwen:1"></label>
+          <small>填入根目录才启用。请先按 runners/qwen/README.md 准备两套数据和镜像。</small>
+        </details>
+        <small>需要 Python 3.10+ 和 Docker 权限。私钥和密码只用于本次连接，平台重启后需重新接入。</small>
+        <button type="submit">验证并接入</button>
+        <div role="status" id="message"></div>
+      </form>
+    </section>
+    <section>
+      <div class="title"><h2>已接入节点</h2><button id="refresh">刷新</button></div>
+      <p id="hint" role="status"></p>
+      <div id="nodes"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

@@ -14,11 +14,6 @@ import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlparse
 
-import httpx
-from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
-
 
 MATH_TASK = "qwen-multiarith"
 QWEN_TASKS = {"qwen-humaneval-plus", MATH_TASK}
@@ -334,6 +329,10 @@ def run_job(client, base, headers, worker_id, job, image, gpu_device):
 
 
 def main():
+    import httpx
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
     parser = argparse.ArgumentParser(description="TraceLab training worker")
     parser.add_argument("--backend", choices=["cpu", "gpu"], required=True)
     parser.add_argument("--id", default=None)
