@@ -230,7 +230,7 @@ function updateHeader() {
   $('sessionLabel').textContent = session? `${session.candidate_name || '候选人'} · ${session.id.slice(0,8).toUpperCase()}` : '尚未开始';
   $('stateBadge').textContent = session?(session.status==='submitted'?'已提交':session.status==='paused'?'已暂停':'进行中'):'未开始';
   $('stateBadge').classList.toggle('done',Boolean(session && session.status==='submitted'));
-  if(session){const typeLabel=session.task.type==='bug-fix'?'Bug 修复':session.task.type==='feature'?'功能实现':session.task.type==='algorithm'?'算法':String(session.task.type||'');$('taskDifficulty').textContent=`${session.task.role} · ${typeLabel} · ${session.task.level}`;}
+  if(session){const typeLabel=session.task.type==='bug-fix'?'Bug 修复':session.task.type==='feature'?'功能实现':session.task.type==='algorithm'?'算法':String(session.task.type||'');$('taskDifficulty').textContent=`${session.task.role} · ${typeLabel} · ${session.task.level}${TraceLabUtils.gpuSupport(session.task)?' · GPUsupport':''}`;}
   $('modeIndicator').textContent = session?.agent_mode==='live'?'AI 已连接':'AI 模拟';
   $('agentModeTag').textContent = session?`${session.agent_mode==='live'?(session.agent_model||'千问'):'模拟模式'} · ${session.ai_used}/${session.ai_limit}`:'—';
   $('checkLLM').disabled = session?.agent_mode!=='live';
@@ -320,7 +320,13 @@ function renderTask(){
   $('taskRequirements').innerHTML='<span>考核重点</span>'+(session.task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('');
   $('taskBriefTitle').textContent=session.task.title;
   $('taskDialogTitle').textContent=session.task.title;
-  $('taskRole').textContent=`${session.task.role} · ${session.task.level}`;
+  const support=TraceLabUtils.gpuSupport(session.task);
+  $('taskRole').textContent=[session.task.role,session.task.level,support].filter(Boolean).join(' · ');
+  const guide=$('trainingGuide');
+  const readme=session.files?.['README.md'] || session.task.starter?.['README.md'];
+  guide.hidden=!(session.task.training && readme);
+  guide.open=false;
+  $('trainingReadme').textContent=guide.hidden?'':readme;
 }
 function renderFileTree(){
   if(!session)return;

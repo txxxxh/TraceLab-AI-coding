@@ -193,3 +193,48 @@ def test_training_definition_rejects_unsafe_module(isolated_app):
         assert exc.status_code == 422
     else:
         raise AssertionError("unsafe training module was accepted")
+
+
+def test_circle_training_worker(monkeypatch, isolated_app):
+    """Opt in with CIRCLE_TRAIN_IMAGE and optionally CIRCLE_TRAIN_BACKEND=gpu."""
+    import os
+    import pytest
+    from workers.train_worker import run_job
+
+    image = os.getenv("CIRCLE_TRAIN_IMAGE")
+    if not image:
+        pytest.skip("requires a local Docker training image")
+    backend = os.getenv("CIRCLE_TRAIN_BACKEND", "cpu")
+    token = "circle-integration-test-token-0123456789"
+    monkeypatch.setenv("TRAIN_WORKER_TOKEN", token)
+    app = isolated_app.app
+    examiner = account(app, "examiner", "circle_examiner")
+    candidate = account(app, "candidate", "circle_candidate")
+    exam = examiner.post("/api/exams", json={
+        "task_id": "research-circle-training", "duration_minutes": 60,
+    }).json()
+    session = candidate.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()
+    url = f"/api/sessions/{session['id']}"
+    path = "app/model.py"
+    solution = session["files"][path].replace("x*0, y*0, y*0", "x*x, x*y, y*y")
+    assert candidate.put(url + "/file", json={"path": path, "content": solution}).status_code == 200
+
+    worker = TestClient(app)
+    headers = {"Authorization": "Bearer " + token}
+    identity = {"worker_id": "circle-worker", "backend": backend}
+    api = "/api/training/worker"
+    assert worker.post(api + "/heartbeat", headers=headers, json=identity).status_code == 200
+    started = candidate.post(url + "/training", json={"backend": backend})
+    assert started.status_code == 200, started.text
+    job = worker.post(api + "/claim", headers=headers, json=identity).json()["job"]
+    assert job["id"] == started.json()["id"]
+    state, metrics, evaluation, error = run_job(
+        worker, "", headers, identity["worker_id"], job, image, os.getenv("TRAIN_GPU_DEVICE", "0"))
+    result = worker.post(f"{api}/jobs/{job['id']}/finish", headers=headers, json={
+        "worker_id": identity["worker_id"], "state": state, "metrics": metrics, "evaluation": evaluation,
+    }).json()
+    assert state == "completed", (error, result)
+    print(backend, metrics, evaluation)
+    assert result["target_passed"] is True
+    artifact = candidate.get(f"{url}/training/{job['id']}/artifacts/model.json")
+    assert len(artifact.json()["weights"]) == 6

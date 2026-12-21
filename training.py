@@ -212,6 +212,7 @@ def install_training_routes(app):
                     session = core.row_or_404(candidate["session_id"])
                     task = core.task_for(session["task_id"], session["task_version"])
                     return {"job": {"id": candidate["id"], "session_id": candidate["session_id"],
+                                    "task_id": session["task_id"],
                                     "backend": candidate["backend"], "snapshot": json.loads(candidate["snapshot"]),
                                     "config": json.loads(candidate["config"]),
                                     "evaluator": task.get("training_evaluator"),
@@ -223,6 +224,7 @@ def install_training_routes(app):
         worker_auth(request)
         with core.db() as conn:
             job = claimed_job(conn, job_id, progress.worker_id)
+            conn.execute("UPDATE training_workers SET last_seen=? WHERE id=?", (core.now(), progress.worker_id))
             log = (job["logs"] + progress.logs)[-100_000:]
             conn.execute("UPDATE training_jobs SET logs=?,heartbeat_at=? WHERE id=?",
                          (log, core.now(), job_id))

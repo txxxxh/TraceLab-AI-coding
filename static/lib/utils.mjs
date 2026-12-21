@@ -7,4 +7,5 @@ export const draftKey = utils.draftKey;
 export const remainingSeconds = utils.remainingSeconds;
 export const formatDuration = utils.formatDuration;
 export const formatTime = utils.formatTime;
+export const { gpuSupport, gpuBadge } = utils;
 export default utils;

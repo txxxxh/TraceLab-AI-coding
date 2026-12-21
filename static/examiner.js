@@ -73,10 +73,10 @@ function renderTaskPreview(task){
   if(!task){$('taskPreview').textContent='题库暂无题目';return;}
   const projectInfo=task.repository?'工程题 · '+task.file_count+' 个文件 · 建议 '+task.duration_minutes+' 分钟':'';
   const typeLabel=task.type==='bug-fix'?'Bug 修复':task.type==='feature'?'功能实现':task.type==='algorithm'?'算法':task.type;
-  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(projectInfo)}</p><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
+  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} ${TraceLabUtils.gpuBadge(task)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(projectInfo)}</p><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
 }
 function fillTaskSelect(list,recommended){
-  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
+  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}${TraceLabUtils.gpuSupport(t)?' · GPUsupport':''}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
   renderTaskPreview(list[0]);
 }
 function fillRoleSelect(list){

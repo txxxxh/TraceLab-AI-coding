@@ -1,0 +1,14 @@
+.bank-task-meta { flex-wrap: wrap; }
+.bank-task-meta .gpu-support, .preview-head .gpu-support {
+  display: inline-flex; align-items: center; white-space: nowrap;
+  font: 600 11px/1.5 system-ui, sans-serif; border-radius: 5px;
+  border: 1px solid #398978; padding: 0 5px; color: #a5f3d4; background: #133932;
+}
+.bank-task-meta span.gpu-support::before { content: none; }
+.training-guide { margin: 14px 0; }
+.training-guide summary { font-weight: 600; cursor: pointer; }
+.training-guide pre {
+  max-height: 35vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 14px/1.75 system-ui, sans-serif; padding: 12px; background: #80808012;
+}
+.task-dialog:has(.training-guide[open]) { max-height: 88vh; overflow-y: auto; }

@@ -69,3 +69,45 @@ GPU Worker 主动连接平台，无需把远端 Docker daemon 暴露到网络。
 - 产物保存在 `DATABASE_PATH` 所在目录下的 `training_artifacts/`。备份和清理时应包含此目录。
 - 一个 Worker 同时运行一个任务；要增加并发可启动多个不同 ID 的 Worker，并为 GPU 指定不同设备。
 - 隐藏评估仅接收模型产物，不挂载考生代码快照；它产出的指标与目标达成情况单独展示，不改动原有代码测试评分。
+
+## 圆形区域二分类训练题
+
+重启平台和 Worker 后，创建考试时选择“训练圆形区域二分类器”
+（research-circle-training）。直接训练可得到线性基线，按题内 README
+补全特征后再次训练。两次训练均计入 5 次限额。独立评估使用 10000 个样本。
+
+Worker 将 TRAIN_BACKEND 设为 cpu 或 gpu。此题 CPU 镜像需要 NumPy，
+GPU 镜像需要 NumPy 和支持 CUDA 的 PyTorch。GPU 模式下没有 CUDA 会报错。
+旧 Worker 未传此变量时，脚本默认使用 CPU。
+
+在已准备好镜像的机器上，可用隔离测试数据库和真实 Docker 容器验证提交、
+领取、训练、独立评估和模型下载。PowerShell 示例：
+
+~~~powershell
+$env:CIRCLE_TRAIN_IMAGE = 'tracelab-python-runner:3.12-v1'
+$env:CIRCLE_TRAIN_BACKEND = 'cpu'
+python -m pytest tests/test_training.py -k circle_training_worker -qs
+~~~
+
+验证 GPU 时将上述两个变量分别改为本地 CUDA 镜像名和 gpu，再执行测试。
+该测试使用参考解，未设置 CIRCLE_TRAIN_IMAGE 时跳过。
+
+## Qwen2.5-Coder 代码微调考试
+
+题目 ID 为 `qwen-humaneval-plus`。在 GPU Worker 所在的机器上按
+[准备说明](runners/qwen/README.md) 构建镜像并下载只读资源。平台需同步更新
+`training.py`、题库和 Worker。考试时长建议 240 分钟，每人最多训练 5 次。
+每次作业的 3600 秒上限包括训练、GPU 生成和 CPU 执行测试。
+正式交卷会读取当前 revision 最后一次完成的作业，改动报告或代码后须重新训练。
+
+## 如何识别训练题
+
+题库可搜索 `GPUsupport`，标记来自题目的 training.backends。它表示允许提交 GPU 作业。
+是否有在线 Worker 请看考生工作区的训练后端选择器，是否使用 CUDA 取决于训练代码。
+点开考生端题目详情的“数据来源、获取方式与参考方法”，或直接阅读工作区 README.md。
+新建考试使用最新版题面，已创建的考试仍绑定创建时的版本。
+
+- `qwen-humaneval-plus` 用 MBPP 训练集微调代码助手，由 HumanEval+ 独立评测。
+- `qwen-multiarith` 用 MultiArith 训练集微调算术应用题模型，评测纯数字输出和准确率。
+- 两道小模型题都只支持 GPU。[离线资源、数据清洗与基线复测](runners/qwen/README.md)。
+- 线性预测、圆形分类与四道模拟策略题支持 CPU 和 GPU Worker。圆形分类的 GPU 分支使用 CUDA，其余示例默认用 CPU 运算。

@@ -20,6 +20,10 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 
+MATH_TASK = "qwen-multiarith"
+QWEN_TASKS = {"qwen-humaneval-plus", MATH_TASK}
+
+
 def safe_snapshot_path(raw):
     path = PurePosixPath(raw)
     if (not raw or "\\" in raw or path.is_absolute() or raw != path.as_posix()
@@ -33,6 +37,16 @@ def docker_command(job, workspace, output, image, gpu_device, worker_id=None):
     module = config["module"]
     if not re.fullmatch(r"app(?:\.[A-Za-z_][A-Za-z0-9_]*)+", module):
         raise ValueError("invalid training module")
+    command = sandbox_command(job, workspace, output, gpu_device, worker_id)
+    if job.get("task_id") in QWEN_TASKS:
+        assets = Path(os.environ["TRAIN_QWEN_ROOT"]).resolve()
+        command += readonly_mount(assets / "model", "/base")
+        split = "math_train" if job["task_id"] == MATH_TASK else "train"
+        command += readonly_mount(assets / split, "/data")
+    return command + [image, "python", "-B", "-m", module]
+
+
+def sandbox_command(job, workspace, output, gpu_device, worker_id):
     backend = job["backend"]
     memory = os.getenv("TRAIN_GPU_MEMORY", "16g") if backend == "gpu" else os.getenv("TRAIN_CPU_MEMORY", "4g")
     cpus = os.getenv("TRAIN_GPU_CPUS", "4") if backend == "gpu" else os.getenv("TRAIN_CPU_CPUS", "2")
@@ -45,15 +59,16 @@ def docker_command(job, workspace, output, image, gpu_device, worker_id=None):
                "--ulimit", f"fsize={max_file_bytes}:{max_file_bytes}",
                "--user=65534:65534", "--tmpfs=/tmp:rw,nosuid,size=512m",
                "--mount", f"type=bind,src={workspace},dst=/workspace,readonly",
-               "--mount", f"type=bind,src={output},dst=/output",
                "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
                "-e", "HOME=/tmp", "-e", "XDG_CACHE_HOME=/tmp/.cache",
-               "-e", "TRAIN_OUTPUT_DIR=/output"]
+               "-e", "TRAIN_OUTPUT_DIR=/output", "-e", f"TRAIN_BACKEND={backend}"]
+    if output is not None:
+        command += ["--mount", f"type=bind,src={output},dst=/output"]
     if worker_id:
         command += ["--label", f"tracelab.worker={worker_id}"]
     if backend == "gpu":
         command += ["--gpus", f"device={gpu_device}"]
-    return command + [image, "python", "-B", "-m", module]
+    return command
 
 
 def collect_output(pipe, chunks):
@@ -156,6 +171,113 @@ def evaluate_job(job, root, output, image):
     return value
 
 
+def readonly_mount(folder, target):
+    return ["--mount", f"type=bind,src={folder},dst={target},readonly"]
+
+
+def qwen_command(stage, job, root, assets, image, gpu_device, worker_id):
+    judge = Path(__file__).resolve().parents[1] / "runners" / "qwen" / "judge"
+    generate = stage == "generate"
+    if not generate:
+        judge = root / "evaluator"
+        judge.mkdir()
+        judge.chmod(0o755)
+        (judge / "check.py").write_text(job["evaluator"], encoding="utf-8")
+    stage_job = dict(job, backend="gpu" if generate else "cpu")
+    output = root / "predictions" if generate else None
+    command = sandbox_command(stage_job, judge, output, gpu_device, worker_id)
+    math_task = job.get("task_id") == MATH_TASK
+    command += readonly_mount(assets / ("math_test" if math_task else "eval"), "/benchmark")
+    if generate:
+        command += readonly_mount(assets / "model", "/base")
+        command += readonly_mount(root / "output", "/adapter")
+    else:
+        # Generated programs never see the adapter, GPU, or a writable results mount.
+        command += readonly_mount(root / "predictions", "/predictions")
+    command += [image, "python", "-B", f"/workspace/{stage}.py"]
+    if generate and math_task:
+        command.append("--multiarith")
+    return command
+
+
+def parse_qwen_score(tail, task_id="qwen-humaneval-plus"):
+    line = tail.strip().splitlines()[-1]
+    if not line.startswith("RESULT "):
+        raise ValueError("Missing EvalPlus results")
+    score = json.loads(line[7:])
+    if task_id == MATH_TASK:
+        if (score["total"] != 180 or not 0 <= score["correct"] <= score["valid"] <= 180
+                or score["accuracy"] != score["correct"] / 180):
+            raise ValueError("Incomplete MultiArith results")
+        score["benchmark_score"] = 100 * score["accuracy"]
+        score["delta_pp"] = 100 * (score["correct"] - 2) / 180
+        return score
+    if (score["total"] != 164 or not 0 <= score["plus_passed"] <= 164
+            or score["plus_pass1"] != score["plus_passed"] / 164
+            or not score["plus_pass1"] <= score["humaneval_pass1"] <= 1):
+        raise ValueError("Incomplete EvalPlus results")
+    score["benchmark_score"] = 100 * score["plus_pass1"]
+    score["delta_pp"] = 100 * (score["plus_passed"] - 73) / 164
+    return score
+
+
+def run_container(command, output, client, base, headers, worker_id, job, started):
+    container_name = "tracelab-train-" + job["id"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    chunks = queue.Queue(maxsize=256)
+    reader = threading.Thread(target=collect_output, args=(process.stdout, chunks), daemon=True)
+    reader.start()
+    tail = ""
+    max_output_bytes = max(1, int(os.getenv("TRAIN_MAX_OUTPUT_MB", "500"))) * 1024 * 1024
+    state = None
+    last_log = ""
+    while process.poll() is None:
+        log = last_log
+        while not chunks.empty() and len(log) < 8192:
+            log += chunks.get_nowait()
+        last_log, log = log[8192:], log[:8192]
+        tail = (tail + log)[-8192:]
+        try:
+            response = client.post(f"{base}/api/training/worker/jobs/{job['id']}/progress",
+                                   headers=headers, json={"worker_id": worker_id, "logs": log}, timeout=10)
+            response.raise_for_status()
+            cancel = response.json()["cancel"]
+        except Exception:
+            cancel = True  # stop untracked compute if the control plane is unavailable
+            state = "failed"
+        if cancel:
+            state = state or "cancelled"
+        if time.monotonic() - started >= job["config"]["max_seconds"]:
+            state = "timeout"
+        if sum(path.stat().st_size for path in output.rglob("*")
+               if path.is_file() and not path.is_symlink()) > max_output_bytes:
+            state = "failed"
+        if state:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=15)
+            break
+        time.sleep(2)
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        state = "timeout"
+    reader.join(timeout=2)
+    remaining = last_log
+    while not chunks.empty():
+        remaining += chunks.get_nowait()
+    if remaining:
+        for index in range(0, len(remaining), 8192):
+            try:
+                client.post(f"{base}/api/training/worker/jobs/{job['id']}/progress",
+                            headers=headers, json={"worker_id": worker_id,
+                                                   "logs": remaining[index:index + 8192]}, timeout=10).raise_for_status()
+            except Exception:
+                break
+    state = state or ("completed" if process.returncode == 0 else "failed")
+    return state, process.returncode, (tail + remaining)[-8192:]
+
+
 def run_job(client, base, headers, worker_id, job, image, gpu_device):
     with tempfile.TemporaryDirectory(prefix="tracelab-training-") as folder:
         root = Path(folder)
@@ -171,63 +293,41 @@ def run_job(client, base, headers, worker_id, job, image, gpu_device):
             target = workspace.joinpath(*path.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+        qwen = job.get("task_id") in QWEN_TASKS
+        if qwen:
+            if job["backend"] != "gpu" or not os.getenv("TRAIN_QWEN_ROOT"):
+                return "failed", {}, {}, "Qwen GPU assets not configured"
+            assets = Path(os.environ["TRAIN_QWEN_ROOT"]).resolve()
+            image = os.getenv("TRAIN_QWEN_IMAGE", "tracelab-qwen:1")
         command = docker_command(job, workspace, output, image, gpu_device, worker_id)
-        container_name = "tracelab-train-" + job["id"]
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        chunks = queue.Queue(maxsize=256)
-        threading.Thread(target=collect_output, args=(process.stdout, chunks), daemon=True).start()
         started = time.monotonic()
-        max_output_bytes = max(1, int(os.getenv("TRAIN_MAX_OUTPUT_MB", "500"))) * 1024 * 1024
-        state = None
-        last_log = ""
-        while process.poll() is None:
-            log = last_log
-            while not chunks.empty() and len(log) < 8192:
-                log += chunks.get_nowait()
-            last_log, log = log[8192:], log[:8192]
-            try:
-                response = client.post(f"{base}/api/training/worker/jobs/{job['id']}/progress",
-                                       headers=headers, json={"worker_id": worker_id, "logs": log}, timeout=10)
-                response.raise_for_status()
-                cancel = response.json()["cancel"]
-            except Exception:
-                cancel = True  # stop untracked compute if the control plane is unavailable
-                state = "failed"
-            if cancel:
-                state = state or "cancelled"
-            if time.monotonic() - started >= job["config"]["max_seconds"]:
-                state = "timeout"
-            if sum(path.stat().st_size for path in output.rglob("*")
-                   if path.is_file() and not path.is_symlink()) > max_output_bytes:
-                state = "failed"
-            if state:
-                subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=15)
-                break
-            time.sleep(2)
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            state = "timeout"
-        remaining = last_log
-        while not chunks.empty():
-            remaining += chunks.get_nowait()
-        if remaining:
-            for index in range(0, len(remaining), 8192):
-                try:
-                    client.post(f"{base}/api/training/worker/jobs/{job['id']}/progress",
-                                headers=headers, json={"worker_id": worker_id,
-                                                       "logs": remaining[index:index + 8192]}, timeout=10).raise_for_status()
-                except Exception:
-                    break
-        state = state or ("completed" if process.returncode == 0 else "failed")
+
+        def run(command, folder):
+            return run_container(command, folder, client, base, headers, worker_id, job, started)
+
+        state, exit_code, _ = run(command, output)
         metrics, evaluation = {}, {}
-        error = "" if state == "completed" else f"训练容器退出码 {process.returncode}"
+        error = "" if state == "completed" else f"训练容器退出码 {exit_code}"
         if state == "completed":
             try:
+                if qwen:
+                    for name in ("adapter_config.json", "adapter_model.safetensors"):
+                        path = output / name
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size > 32_000_000:
+                            raise ValueError("Invalid LoRA adapter file")
                 metrics = upload_results(client, base, headers, worker_id, job, output)
-                evaluation = evaluate_job(job, root, output, image)
+                if qwen:
+                    predictions = root / "predictions"
+                    predictions.mkdir(mode=0o777)
+                    predictions.chmod(0o777)
+                    for stage in ("generate", "check"):
+                        command = qwen_command(stage, job, root, assets, image, gpu_device, worker_id)
+                        state, code, tail = run(command, predictions)
+                        if state != "completed":
+                            return state, metrics, {}, f"{stage} failed ({code})"
+                    evaluation = parse_qwen_score(tail, job["task_id"])
+                else:
+                    evaluation = evaluate_job(job, root, output, image)
             except Exception as exc:
                 state, error = "failed", f"训练产物或隐藏评估失败：{type(exc).__name__}"
         return state, metrics, evaluation, error
@@ -257,7 +357,7 @@ def main():
     gpu_device = os.getenv("TRAIN_GPU_DEVICE", "0")
     cleanup_orphans(worker_id)
     preflight_image(args.backend, image, gpu_device)
-    with httpx.Client() as client:
+    with httpx.Client(limits=httpx.Limits(keepalive_expiry=3)) as client:
         while True:
             try:
                 identity = {"worker_id": worker_id, "backend": args.backend}

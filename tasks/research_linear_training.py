@@ -4,12 +4,20 @@ TASK = {
     "id": "research-linear-training", "order": 52, "role": "Research Scientist",
     "title": "训练并交付可复现的线性预测模型", "level": "中级", "type": "feature",
     "tags": ["python", "numpy", "training", "regression"], "duration_minutes": 180,
-    "description": "实现多文件训练项目：读取给定数据、训练线性模型、输出模型参数与训练指标，并在 CPU 或 GPU Worker 上运行完整训练。",
+    "description": "从随题提供的 data/train.csv 读取 9 组观测值，拟合一元线性模型并导出参数。独立样本均方误差须不超过 0.01。数据格式和拟合建议见 README.md。",
     "checklist": ["实现模型拟合与预测", "读取训练集并固定随机种子", "训练结果写入 TRAIN_OUTPUT_DIR",
                   "产出 model.json 和 metrics.json", "运行单元测试与独立训练任务"],
     "starter": {
         "README.md": """# 线性预测模型训练
 
+## 数据来源与获取
+这是平台构造的无噪声数值样本。工作区的 data/train.csv 有标题行 x,y 和 9 行数据，x 从 -4 到 4。无需联网，用 csv.DictReader 逐行读取并转为浮点数。评估会使用训练区间外的点，请勿按行号记答案。
+
+## 参考方法
+先用常数均值预测作为对照，再用中心化最小二乘拟合。先求 x、y 的均值，用两列偏差的乘积和除以 x 的偏差平方和得到斜率，再由均值求截距。为输入长度不一致或 x 方差为零定义处理方式。用另一组正负斜率样本检验函数是否通用。
+初始代码含待实现部分，先通过代码测试再开始训练。每场最多 5 次，每次 10 分钟。CPU 足以完成本题，选择 GPU Worker 也不会自动把普通 Python 运算转到显卡。
+
+## 接口与验收
 实现 `app/model.py` 和 `app/train.py`。训练数据在 `data/train.csv`，列为 x,y。
 模型形式为 y = slope * x + intercept。`fit_linear(xs, ys)` 返回 `(slope, intercept)`，
 `predict(xs, slope, intercept)` 返回预测值列表。训练脚本须读取数据并固定随机种子，
