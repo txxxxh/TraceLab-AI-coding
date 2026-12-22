@@ -73,7 +73,7 @@ def session_factory(candidate_client):
     return create
 
 
-def _new_account(client: TestClient, role: str) -> dict:
+def _new_account(client: TestClient, role: str, admin=None) -> dict:
     suffix = uuid.uuid4().hex[:12]
     account = {
         "username": f"fixture_{role}_{suffix}",
@@ -82,6 +82,11 @@ def _new_account(client: TestClient, role: str) -> dict:
         "role": role,
     }
     response = client.post("/api/auth/register", json=account)
+    if role == "examiner":
+        assert response.status_code == 202, response.text
+        approved = admin.patch(f"/api/admin/users/{response.json()['id']}", json={"status": "active"})
+        assert approved.status_code == 200, approved.text
+        response = client.post("/api/auth/login", json={"username": account["username"], "password": account["password"]})
     assert response.status_code == 200, response.text
     csrf = client.cookies.get("tracelab_csrf")
     assert csrf
@@ -102,6 +107,20 @@ def second_candidate_client(isolated_app):
 
 
 @pytest.fixture
-def examiner_client(isolated_app):
+def admin_client(isolated_app):
+    username, password = "fixture_admin", "secret88"
+    with isolated_app.db() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+    if not existing:
+        isolated_app.bootstrap_admin(username, "Fixture admin", password)
     with closing(TestClient(isolated_app.app)) as client:
-        yield _new_account(client, "examiner")
+        response = client.post("/api/auth/login", json={"username": username, "password": password})
+        assert response.status_code == 200, response.text
+        client.headers["X-CSRF-Token"] = client.cookies.get("tracelab_csrf")
+        yield client
+
+
+@pytest.fixture
+def examiner_client(isolated_app, admin_client):
+    with closing(TestClient(isolated_app.app)) as client:
+        yield _new_account(client, "examiner", admin_client)

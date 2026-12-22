@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#111827" />
   <title>TraceLab · 登录</title>
-  <link rel="stylesheet" href="/static/auth.css?v=20261104-1" />
+  <link rel="stylesheet" href="/static/auth.css?v=admin-1" />
 </head>
 <body>
   <select class="locale-select auth-locale" data-locale-select aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option></select>
@@ -17,7 +17,7 @@
         <div id="registerFields" class="hidden">
           <p>用户名不区分大小写，不能重复注册。密码须为 8–128 位，包含英文字母和数字。</p>
           <label>姓名</label><input id="displayName" maxlength="60" autocomplete="name" placeholder="请输入姓名" />
-          <label>注册身份</label><div class="role-choices"><label><input type="radio" name="role" value="candidate" checked /><span><b>考生</b><small>进入考试并提交答卷</small></span></label><label><input type="radio" name="role" value="examiner" /><span><b>考官</b><small>创建考试并查看记录</small></span></label></div>
+          <label>注册身份</label><div class="role-choices"><label><input type="radio" name="role" value="candidate" checked /><span><b>考生</b><small>进入考试并提交答卷</small></span></label><label><input type="radio" name="role" value="examiner" /><span><b>考官</b><small>管理员审批后开通</small></span></label></div>
         </div>
         <label>用户名</label><input id="username" maxlength="32" autocomplete="username" placeholder="3–32 位英文字母、数字、_ 或 -" required />
         <label>密码</label><input id="password" type="password" maxlength="128" autocomplete="current-password" placeholder="请输入密码" required />
@@ -27,6 +27,6 @@
       <p class="switch-hint" id="switchHint">还没有账号？<button data-switch="register">立即注册</button></p>
     </section>
   </main>
-  <script src="/static/i18n.js?v=20261217-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/auth.js?v=20261217-1"></script>
+  <script src="/static/i18n.js?v=20261217-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/auth.js?v=admin-1"></script>
 </body>
 </html>

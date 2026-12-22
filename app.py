@@ -31,6 +31,8 @@ from dotenv import load_dotenv
 
 from tasks import TASKS, get_task, public_task, recommend_tasks
 from harness import HarnessEvent, HarnessRunner, RunStatus, ScriptedModelController, TERMINAL_STATES
+from admin_access import (EXAMINER_PERMISSIONS, can, create_audit_table, home_for,
+                          migrate_postgres_users, migrate_sqlite_users, permissions_for)
 
 ROOT = Path(__file__).resolve().parent
 # Read secrets from .env in the project root. Host environment wins if already set.
@@ -340,8 +342,10 @@ def setup_postgres():
         conn.execute("""CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY, username TEXT NOT NULL, display_name TEXT NOT NULL,
             password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('candidate','examiner')), created_at TEXT NOT NULL,
-            locale TEXT NOT NULL DEFAULT 'zh-CN')""")
+            role TEXT NOT NULL CHECK(role IN ('candidate','examiner','admin')), created_at TEXT NOT NULL,
+            locale TEXT NOT NULL DEFAULT 'zh-CN', status TEXT NOT NULL DEFAULT 'active', permissions TEXT)""")
+        migrate_postgres_users(conn)
+        create_audit_table(conn)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))")
         conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
             token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
@@ -436,8 +440,9 @@ def setup_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
             display_name TEXT NOT NULL, password_hash TEXT NOT NULL,
-            password_salt TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('candidate','examiner')),
-            created_at TEXT NOT NULL)""")
+            password_salt TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('candidate','examiner','admin')),
+            created_at TEXT NOT NULL, locale TEXT NOT NULL DEFAULT 'zh-CN',
+            status TEXT NOT NULL DEFAULT 'active', permissions TEXT)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
             token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
             created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -456,6 +461,8 @@ def setup_db():
         user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "locale" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN locale TEXT NOT NULL DEFAULT 'zh-CN'")
+        migrate_sqlite_users(conn)
+        create_audit_table(conn)
         session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
         p0_migrations = {
             "exam_template_id": "TEXT", "deadline_at": "TEXT", "valid_from": "TEXT",
@@ -742,7 +749,8 @@ HARNESS_RUNS_LOCK = threading.Lock()
 def public_user(row):
     return {"id": row["id"], "username": row["username"],
             "display_name": row["display_name"], "role": row["role"],
-            "locale": row["locale"] if "locale" in row.keys() else "zh-CN"}
+            "locale": row["locale"] if "locale" in row.keys() else "zh-CN",
+            "status": row["status"], "permissions": permissions_for(row)}
 
 
 def password_digest(password, salt_hex=None):
@@ -751,13 +759,45 @@ def password_digest(password, salt_hex=None):
     return salt.hex(), digest.hex()
 
 
+def validate_password(password):
+    if not 8 <= len(password) <= 128 or not re.search(r"[A-Za-z]", password) or not re.search(r"[0-9]", password):
+        raise HTTPException(422, "密码须为 8–128 位，包含英文字母和数字")
+
+
+def lock_accounts(conn):
+    if USING_POSTGRES:
+        conn.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def bootstrap_admin(username, display_name, password):
+    """Create the first administrator through trusted local deployment tooling."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,32}", username) or not 1 <= len(display_name.strip()) <= 60:
+        raise HTTPException(422, "管理员用户名或姓名格式无效")
+    validate_password(password)
+    salt, digest = password_digest(password)
+    with db() as conn:
+        lock_accounts(conn)
+        if conn.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone():
+            raise HTTPException(409, "已存在管理员，请通过管理后台创建或分配权限")
+        user_id = str(uuid.uuid4())
+        result = conn.execute("""INSERT INTO users
+            (id,username,display_name,password_hash,password_salt,role,created_at,locale,status)
+            VALUES(?,?,?,?,?,'admin',?,'zh-CN','active') ON CONFLICT DO NOTHING""",
+            (user_id, username, display_name.strip(), digest, salt, now()))
+        if result.rowcount != 1:
+            raise HTTPException(409, "用户名已存在")
+    return user_id
+
+
 def current_user(request, required=True):
     token = request.cookies.get(AUTH_COOKIE, "")
     if token:
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         with db() as conn:
             row = conn.execute("""SELECT u.* FROM auth_sessions a JOIN users u ON u.id=a.user_id
-                WHERE a.token_hash=? AND a.expires_at>?""", (token_hash, now())).fetchone()
+                WHERE a.token_hash=? AND a.expires_at>? AND u.status='active'""", (token_hash, now())).fetchone()
         if row:
             return row
     if required:
@@ -768,8 +808,15 @@ def current_user(request, required=True):
 def require_role(request, role):
     user = current_user(request)
     if user["role"] != role:
-        name = "考官" if role == "examiner" else "考生"
+        name = {"examiner": "考官", "candidate": "考生", "admin": "管理员"}[role]
         raise HTTPException(403, f"该功能仅限{name}账号")
+    return user
+
+
+def require_permission(request, *permissions):
+    user = current_user(request)
+    if not can(user, *permissions):
+        raise HTTPException(403, "当前账号没有该功能的权限")
     return user
 
 
@@ -781,7 +828,7 @@ def exam_grant(request, sid):
 def authorize_session(request, sid, examiner_read=False, *, allow_result=False):
     user = current_user(request)
     row = row_or_404(sid)
-    if user["role"] == "examiner" and examiner_read and not row["is_mock"]:
+    if examiner_read and not row["is_mock"] and can(user, "manage_exams", "grade_exams"):
         return row, user
     if user["role"] != "candidate" or row["user_id"] != user["id"]:
         raise HTTPException(403, "你无权访问该考试记录")
@@ -1118,6 +1165,16 @@ class LocaleUpdate(BaseModel):
     locale: str = Field(pattern=r"^(zh-CN|en)$")
 
 
+class AdminAccountUpdate(BaseModel):
+    role: Literal["candidate", "examiner", "admin"] | None = None
+    status: Literal["active", "pending", "rejected", "disabled"] | None = None
+    permissions: list[str] | None = Field(default=None, max_length=len(EXAMINER_PERMISSIONS))
+
+
+class AdminPasswordReset(BaseModel):
+    password: str = Field(min_length=8, max_length=128)
+
+
 def login_key(request, username):
     host = request.client.host if request.client else "unknown"
     return f"{host}:{username.strip().lower()}"
@@ -1141,7 +1198,7 @@ def record_login_failure(key):
 def login_page(request: Request):
     user = current_user(request, required=False)
     if user:
-        return RedirectResponse("/examiner" if user["role"] == "examiner" else "/")
+        return RedirectResponse(home_for(user["role"]))
     return FileResponse(ROOT / "static" / "login.html")
 
 
@@ -1151,22 +1208,28 @@ def register(data: RegisterAccount, response: Response):
     display_name = data.display_name.strip()
     if not display_name:
         raise HTTPException(422, "请填写姓名")
-    if not re.search(r"[A-Za-z]", data.password) or not re.search(r"[0-9]", data.password):
-        raise HTTPException(422, "密码须为 8–128 位，包含英文字母和数字")
+    validate_password(data.password)
     salt, digest = password_digest(data.password)
     user_id = str(uuid.uuid4())
+    status = "pending" if data.role == "examiner" else "active"
     with db() as conn:
         # Let the case-insensitive unique constraint arbitrate concurrent registrations.
         inserted = conn.execute("""INSERT INTO users
-            (id,username,display_name,password_hash,password_salt,role,created_at,locale)
-            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-            (user_id, username, display_name, digest, salt, data.role, now(), data.locale))
+            (id,username,display_name,password_hash,password_salt,role,created_at,locale,status)
+            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+            (user_id, username, display_name, digest, salt, data.role, now(), data.locale, status))
         if inserted.rowcount != 1:
             raise HTTPException(409, "用户名已注册，请直接登录")
-        create_login(conn, user_id, response)
+        if status == "active":
+            create_login(conn, user_id, response)
+        else:
+            response.status_code = 202
+            response.delete_cookie(AUTH_COOKIE)
+            response.delete_cookie(CSRF_COOKIE)
     return {"id": user_id, "username": username, "display_name": display_name,
-            "role": data.role, "locale": data.locale,
-            "redirect": "/examiner" if data.role == "examiner" else "/"}
+            "role": data.role, "locale": data.locale, "status": status,
+            "redirect": home_for(data.role) if status == "active" else None,
+            "message": "考官注册已提交，请等待管理员审批" if status == "pending" else None}
 
 
 @app.post("/api/auth/login")
@@ -1183,11 +1246,15 @@ def login(data: LoginAccount, response: Response, request: Request):
         if not hmac.compare_digest(digest, user["password_hash"]):
             record_login_failure(key)
             raise HTTPException(401, "用户名或密码错误")
+        if user["status"] != "active":
+            messages = {"pending": "考官注册正在等待管理员审批", "rejected": "考官注册申请未通过审批",
+                        "disabled": "账号已停用，请联系管理员"}
+            raise HTTPException(403, messages.get(user["status"], "账号当前不可用"))
         create_login(conn, user["id"], response)
     with LOGIN_FAILURES_LOCK:
         LOGIN_FAILURES.pop(key, None)
     result = public_user(user)
-    result["redirect"] = "/examiner" if user["role"] == "examiner" else "/"
+    result["redirect"] = home_for(user["role"])
     return result
 
 
@@ -1225,8 +1292,8 @@ def index(request: Request):
     user = current_user(request, required=False)
     if not user:
         return RedirectResponse("/login")
-    if user["role"] == "examiner":
-        return RedirectResponse("/examiner")
+    if user["role"] != "candidate":
+        return RedirectResponse(home_for(user["role"]))
     return FileResponse(ROOT / "static" / "index.html")
 
 
@@ -1235,15 +1302,106 @@ def examiner_index(request: Request):
     user = current_user(request, required=False)
     if not user:
         return RedirectResponse("/login")
-    if user["role"] != "examiner":
+    if user["role"] not in ("examiner", "admin"):
         return RedirectResponse("/")
     return FileResponse(ROOT / "static" / "examiner.html")
 
 
 @app.get("/question-bank")
 def question_bank_page(request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "manage_tasks")
     return FileResponse(ROOT / "static" / "question-bank.html")
+
+
+@app.get("/admin")
+def admin_index(request: Request):
+    user = current_user(request, required=False)
+    if not user:
+        return RedirectResponse("/login")
+    if user["role"] != "admin":
+        return RedirectResponse(home_for(user["role"]))
+    return FileResponse(ROOT / "static" / "admin.html")
+
+
+def admin_user_view(row):
+    return {**public_user(row), "created_at": row["created_at"]}
+
+
+def admin_change(conn, actor, target, action, detail):
+    conn.execute("INSERT INTO admin_audit (id,actor_id,target_id,action,at,detail) VALUES(?,?,?,?,?,?)",
+                 (str(uuid.uuid4()), actor, target, action, now(), json.dumps(detail, ensure_ascii=False)))
+
+
+def locked_admin_target(conn, actor_id, target_id):
+    lock_accounts(conn)
+    actor = conn.execute("SELECT * FROM users WHERE id=?", (actor_id,)).fetchone()
+    if not actor or actor["role"] != "admin" or actor["status"] != "active":
+        raise HTTPException(403, "管理员权限已失效")
+    if actor_id == target_id:
+        raise HTTPException(409, "不能修改或停用自己的管理员账号")
+    target = conn.execute("SELECT * FROM users WHERE id=?", (target_id,)).fetchone()
+    if not target:
+        raise HTTPException(404, "账号不存在")
+    return target
+
+
+@app.get("/api/admin/users")
+def admin_users(request: Request):
+    require_role(request, "admin")
+    with db() as conn:
+        users = conn.execute("SELECT * FROM users ORDER BY created_at DESC, id").fetchall()
+    return {"users": [admin_user_view(row) for row in users], "permissions": EXAMINER_PERMISSIONS}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: str, data: AdminAccountUpdate, request: Request):
+    actor = require_role(request, "admin")
+    if data.permissions is not None and (len(set(data.permissions)) != len(data.permissions)
+                                        or not set(data.permissions) <= set(EXAMINER_PERMISSIONS)):
+        raise HTTPException(422, "权限列表无效")
+    with db() as conn:
+        target = locked_admin_target(conn, actor["id"], user_id)
+        role = data.role or target["role"]
+        status = data.status or target["status"]
+        if data.role and role != "examiner" and data.status is None and status in ("pending", "rejected"):
+            status = "active"
+        if status in ("pending", "rejected") and role != "examiner":
+            raise HTTPException(422, "审批状态仅适用于考官账号")
+        if data.permissions is not None and role != "examiner":
+            raise HTTPException(422, "仅考官支持单项权限分配")
+        permissions = (data.permissions if data.permissions is not None else
+                       permissions_for(target) if target["role"] == "examiner" else list(EXAMINER_PERMISSIONS))
+        encoded = json.dumps(permissions) if role == "examiner" else None
+        conn.execute("UPDATE users SET role=?,status=?,permissions=? WHERE id=?", (role, status, encoded, user_id))
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        before, after = admin_user_view(target), admin_user_view(row)
+        if before != after:
+            conn.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+            admin_change(conn, actor["id"], user_id, "account_updated", {"before": before, "after": after})
+    return after
+
+
+@app.post("/api/admin/users/{user_id}/reset-password")
+def admin_reset_password(user_id: str, data: AdminPasswordReset, request: Request):
+    actor = require_role(request, "admin")
+    validate_password(data.password)
+    salt, digest = password_digest(data.password)
+    with db() as conn:
+        locked_admin_target(conn, actor["id"], user_id)
+        conn.execute("UPDATE users SET password_hash=?,password_salt=? WHERE id=?", (digest, salt, user_id))
+        conn.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+        admin_change(conn, actor["id"], user_id, "password_reset", {})
+    return {"ok": True}
+
+
+@app.get("/api/admin/audit")
+def admin_audit_log(request: Request):
+    require_role(request, "admin")
+    with db() as conn:
+        rows = conn.execute("""SELECT a.*, u.username AS actor_username, t.username AS target_username
+            FROM admin_audit a LEFT JOIN users u ON u.id=a.actor_id LEFT JOIN users t ON t.id=a.target_id
+            ORDER BY a.at DESC, a.id DESC LIMIT 200""").fetchall()
+    return [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
 
 
 @app.get("/api/health")
@@ -1257,7 +1415,7 @@ def health():
 
 @app.post("/api/admin/backup")
 def create_backup(request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "backup")
     backup_dir = DB_PATH.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     if USING_POSTGRES:
@@ -1265,7 +1423,7 @@ def create_backup(request: Request):
         payload = {}
         with db() as conn:
             for table in ("users", "auth_sessions", "question_tasks", "question_task_versions",
-                          "sessions", "events", "test_jobs", "training_jobs", "training_workers"):
+                          "sessions", "events", "test_jobs", "training_jobs", "training_workers", "admin_audit"):
                 payload[table] = list(conn.execute(f"SELECT * FROM {table}").fetchall())
         target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         target.chmod(0o600)
@@ -1295,6 +1453,8 @@ def catalog_view(task):
 @app.get("/api/tasks")
 def tasks(request: Request, role: str | None = None, level: str | None = None, type: str | None = None):
     user = current_user(request)
+    if user["role"] != "candidate" and not can(user, "manage_tasks", "manage_exams", "grade_exams"):
+        raise HTTPException(403, "当前账号没有题库访问权限")
     result = task_catalog()
     if role:
         result = [t for t in result if t["role"] == role]
@@ -1309,31 +1469,31 @@ def tasks(request: Request, role: str | None = None, level: str | None = None, t
 
 @app.get("/api/tasks/recommend")
 def recommend(request: Request, role: str = ""):
-    require_role(request, "examiner")
+    require_permission(request, "manage_exams")
     return recommend_tasks(role, [catalog_view(t) for t in task_catalog()])
 
 
 @app.get("/api/admin/tasks")
 def admin_task_catalog(request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "manage_tasks")
     return task_catalog(include_archived=True, mock=None)
 
 
 @app.post("/api/admin/tasks")
 def create_task(data: dict, request: Request):
-    user = require_role(request, "examiner")
+    user = require_permission(request, "manage_tasks")
     return save_new_task(data, user["id"])
 
 
 @app.put("/api/admin/tasks/{task_id}")
 def update_task(task_id: str, data: dict, request: Request):
-    user = require_role(request, "examiner")
+    user = require_permission(request, "manage_tasks")
     return save_new_task(data, user["id"], expected_id=task_id)
 
 
 @app.post("/api/admin/tasks/{task_id}/archive")
 def archive_task(task_id: str, request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "manage_tasks")
     with db() as conn:
         result = conn.execute("UPDATE question_tasks SET active=0,updated_at=? WHERE task_id=?",
                               (now(), task_id))
@@ -1342,9 +1502,20 @@ def archive_task(task_id: str, request: Request):
     return {"ok": True}
 
 
+@app.post("/api/admin/tasks/{task_id}/restore")
+def restore_task(task_id: str, request: Request):
+    require_permission(request, "manage_tasks")
+    with db() as conn:
+        result = conn.execute("UPDATE question_tasks SET active=1,updated_at=? WHERE task_id=?",
+                              (now(), task_id))
+        if result.rowcount != 1:
+            raise HTTPException(404, "题目不存在")
+    return {"ok": True}
+
+
 @app.get("/api/sessions")
 def list_sessions(request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "manage_exams", "grade_exams")
     with db() as conn:
         rows = conn.execute("""SELECT s.id,s.candidate_name,s.exam_code,s.duration_minutes,s.ai_limit,
             s.created_at,s.joined_at,s.status,s.last_result,s.submission,
@@ -1368,9 +1539,9 @@ def list_sessions(request: Request):
 
 @app.get("/api/candidates")
 def candidate_records(request: Request):
-    require_role(request, "examiner")
+    require_permission(request, "view_candidates")
     with db() as conn:
-        users = conn.execute("SELECT id,username,display_name,created_at FROM users WHERE role='candidate' ORDER BY created_at DESC").fetchall()
+        users = conn.execute("SELECT id,username,display_name,created_at,status FROM users WHERE role='candidate' ORDER BY created_at DESC").fetchall()
         rows = conn.execute("""SELECT id,user_id,task_id,task_version,exam_code,status,created_at,joined_at,submission
             FROM sessions WHERE is_mock=0 AND user_id IS NOT NULL ORDER BY created_at DESC""").fetchall()
     by_user = {}
@@ -1385,6 +1556,16 @@ def candidate_records(request: Request):
     return [{**dict(user), "attended": bool(by_user.get(user["id"])),
              "exam_count": len(by_user.get(user["id"], [])), "exams": by_user.get(user["id"], [])}
             for user in users]
+
+
+@app.get("/api/candidates/eligible")
+def eligible_candidates(request: Request):
+    """Minimal candidate identity data for assigning a newly created exam."""
+    require_permission(request, "manage_exams")
+    with db() as conn:
+        rows = conn.execute("""SELECT id,username,display_name FROM users
+            WHERE role='candidate' AND status='active' ORDER BY display_name,username""").fetchall()
+    return [dict(row) for row in rows]
 
 
 def entry_state(template, current):
@@ -1489,7 +1670,7 @@ def new_exam_code(conn):
 
 @app.post("/api/exams")
 def create_exam(data: CreateExam, request: Request):
-    user = require_role(request, "examiner")
+    user = require_permission(request, "manage_exams")
     task = task_for(data.task_id, data.task_version, require_active=True)
     if is_mock_task(task) or (data.task_version and is_mock_task(task_for(data.task_id))):
         raise HTTPException(422, "初级题仅用于模拟考试，请选择正式题目")
@@ -1500,7 +1681,7 @@ def create_exam(data: CreateExam, request: Request):
             raise HTTPException(422, "考试结束时间必须晚于开始时间")
         if data.candidate_user_ids:
             placeholders = ",".join("?" for _ in data.candidate_user_ids)
-            count = conn.execute(f"SELECT COUNT(*) AS count FROM users WHERE role='candidate' AND id IN ({placeholders})",
+            count = conn.execute(f"SELECT COUNT(*) AS count FROM users WHERE role='candidate' AND status='active' AND id IN ({placeholders})",
                                  data.candidate_user_ids).fetchone()["count"]
             if count != len(set(data.candidate_user_ids)):
                 raise HTTPException(422, "指定的考生账号中包含无效项")
@@ -1637,11 +1818,11 @@ def read_session(sid: str, request: Request):
 
 @app.post("/api/exams/{sid}/control")
 def control_exam(sid: str, data: ExamControl, request: Request):
-    user = require_role(request, "examiner")
+    user = require_permission(request, "manage_exams")
     r = row_or_404(sid)
     if r["is_mock"]:
         raise HTTPException(403, "模拟考试不参与正式考务和评分")
-    if r["created_by_user_id"] and r["created_by_user_id"] != user["id"]:
+    if user["role"] != "admin" and r["created_by_user_id"] and r["created_by_user_id"] != user["id"]:
         raise HTTPException(403, "只能管理自己创建的考试")
     with db() as conn:
         if data.action == "revoke":
@@ -2603,7 +2784,7 @@ class ManualGrade(BaseModel):
 @app.post("/api/sessions/{sid}/grade")
 def grade_session(sid: str, data: ManualGrade, request: Request):
     """考官人工复核工程质量（0–15 分），持久化并参与总分，HMAC 防篡改。"""
-    examiner = require_role(request, "examiner")
+    examiner = require_permission(request, "grade_exams")
     r = row_or_404(sid)
     if r["is_mock"]:
         raise HTTPException(403, "模拟考试不参与正式考务和评分")
