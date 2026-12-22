@@ -6,6 +6,7 @@ import hmac
 import difflib
 from typing import Literal
 import json
+import math
 import os
 import queue
 import re
@@ -249,6 +250,28 @@ def seed_task_bank(conn):
                 WHERE task_id=? AND version=1 AND created_by_user_id IS NULL AND definition=?""",
                 (json.dumps(task, ensure_ascii=False), task_id, json.dumps(broken, ensure_ascii=False)))
         timestamp = now()
+        definition = json.dumps(task, ensure_ascii=False)
+        existing = conn.execute(
+            "SELECT current_version FROM question_tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if existing and task_id not in LEGACY_COURSE:
+            current = conn.execute("""SELECT definition,created_by_user_id
+                FROM question_task_versions WHERE task_id=? AND version=?""",
+                (task_id, existing["current_version"])).fetchone()
+            # Examiner edits remain authoritative. Built-in changes create a new
+            # version so existing exams keep their original task definition.
+            if current and current["created_by_user_id"] is None and json.loads(current["definition"]) != task:
+                version = existing["current_version"] + 1
+                conn.execute("""INSERT INTO question_task_versions
+                    (task_id,version,definition,created_at,created_by_user_id) VALUES(?,?,?,?,NULL)
+                    ON CONFLICT(task_id,version) DO NOTHING""",
+                    (task_id, version, definition, timestamp))
+                conn.execute("""UPDATE question_tasks SET current_version=?,updated_at=?
+                    WHERE task_id=? AND current_version=? AND EXISTS (
+                        SELECT 1 FROM question_task_versions WHERE task_id=? AND version=?
+                        AND definition=? AND created_by_user_id IS NULL)""",
+                    (version, timestamp, task_id, existing["current_version"], task_id, version, definition))
+            continue
         conn.execute("""INSERT INTO question_tasks
             (task_id,current_version,active,created_at,updated_at) VALUES(?,1,1,?,?)
             ON CONFLICT(task_id) DO NOTHING""", (task_id, timestamp, timestamp))
@@ -344,6 +367,22 @@ def setup_postgres():
         conn.execute("""CREATE TABLE IF NOT EXISTS test_jobs (
             session_id TEXT PRIMARY KEY, state TEXT NOT NULL, position INTEGER,
             created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS training_jobs (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, backend TEXT NOT NULL,
+            state TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT,
+            finished_at TEXT, heartbeat_at TEXT, worker_id TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,
+            snapshot TEXT NOT NULL, config TEXT NOT NULL, logs TEXT NOT NULL DEFAULT '',
+            metrics TEXT, evaluation TEXT, target_passed INTEGER,
+            artifacts TEXT NOT NULL DEFAULT '[]', error TEXT)""")
+        conn.execute("ALTER TABLE training_jobs ADD COLUMN IF NOT EXISTS evaluation TEXT")
+        conn.execute("ALTER TABLE training_jobs ADD COLUMN IF NOT EXISTS target_passed INTEGER")
+        conn.execute("""CREATE TABLE IF NOT EXISTS training_workers (
+            id TEXT PRIMARY KEY, backend TEXT NOT NULL, last_seen TEXT NOT NULL)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_training_jobs_session ON training_jobs(session_id,created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_training_jobs_queue ON training_jobs(backend,state,created_at)")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_training_one_active
+            ON training_jobs(session_id) WHERE state IN ('queued','running')""")
         conn.execute("""CREATE TABLE IF NOT EXISTS question_tasks (
             task_id TEXT PRIMARY KEY, current_version INTEGER NOT NULL,
             active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
@@ -435,6 +474,24 @@ def setup_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS test_jobs (
             session_id TEXT PRIMARY KEY, state TEXT NOT NULL, position INTEGER,
             created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS training_jobs (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, backend TEXT NOT NULL,
+            state TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT,
+            finished_at TEXT, heartbeat_at TEXT, worker_id TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL,
+            snapshot TEXT NOT NULL, config TEXT NOT NULL, logs TEXT NOT NULL DEFAULT '',
+            metrics TEXT, evaluation TEXT, target_passed INTEGER,
+            artifacts TEXT NOT NULL DEFAULT '[]', error TEXT)""")
+        training_columns = {row["name"] for row in conn.execute("PRAGMA table_info(training_jobs)")}
+        for name, kind in (("evaluation", "TEXT"), ("target_passed", "INTEGER")):
+            if name not in training_columns:
+                conn.execute(f"ALTER TABLE training_jobs ADD COLUMN {name} {kind}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS training_workers (
+            id TEXT PRIMARY KEY, backend TEXT NOT NULL, last_seen TEXT NOT NULL)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_training_jobs_session ON training_jobs(session_id,created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_training_jobs_queue ON training_jobs(backend,state,created_at)")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_training_one_active
+            ON training_jobs(session_id) WHERE state IN ('queued','running')""")
         conn.execute("""CREATE TABLE IF NOT EXISTS question_tasks (
             task_id TEXT PRIMARY KEY, current_version INTEGER NOT NULL,
             active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
@@ -456,6 +513,7 @@ TASK_FIELDS = {
     "description", "checklist", "starter", "editable", "hidden_tests", "entry",
     "runtime", "image", "hidden_test_path", "test_command", "hidden_test_command",
     "test_count_per_suite", "hidden_test_count", "repository", "assets",
+    "training", "training_evaluator", "training_target",
 }
 
 
@@ -575,6 +633,43 @@ def validate_task_definition(data, expected_id=None):
     if task.get("image", default_image) != default_image:
         raise HTTPException(422, "题目只能使用服务端配置的隔离评测镜像")
     task["image"] = default_image
+    training = task.get("training")
+    if training is not None:
+        if runtime != "python" or not isinstance(training, dict):
+            raise HTTPException(422, "训练仅支持 Python 题目")
+        module = training.get("module")
+        backends = training.get("backends")
+        seconds = training.get("max_seconds")
+        runs = training.get("max_runs")
+        if not isinstance(module, str) or not re.fullmatch(r"app(?:\.[A-Za-z_][A-Za-z0-9_]*)+", module):
+            raise HTTPException(422, "训练入口必须是 app 下的 Python 模块")
+        if not isinstance(backends, list) or not backends or len(set(backends)) != len(backends) or any(
+                backend not in {"cpu", "gpu"} for backend in backends):
+            raise HTTPException(422, "训练后端只能是 cpu 或 gpu")
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not 30 <= seconds <= 3600:
+            raise HTTPException(422, "训练时限必须在 30 到 3600 秒之间")
+        if not isinstance(runs, int) or isinstance(runs, bool) or not 1 <= runs <= 20:
+            raise HTTPException(422, "训练次数必须在 1 到 20 次之间")
+        task["training"] = {"module": module, "backends": backends,
+                            "max_seconds": seconds, "max_runs": runs}
+        evaluator = task.get("training_evaluator")
+        target = task.get("training_target")
+        if evaluator is not None and (not isinstance(evaluator, str) or not evaluator.strip()
+                                      or len(evaluator) > 50_000):
+            raise HTTPException(422, "训练隐藏评估脚本无效")
+        if target is not None:
+            if (not isinstance(target, dict) or not isinstance(target.get("metric"), str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", target["metric"])
+                    or target.get("direction") not in {"min", "max"}
+                    or not isinstance(target.get("threshold"), (int, float))
+                    or isinstance(target["threshold"], bool)
+                    or not math.isfinite(target["threshold"]) or evaluator is None):
+                raise HTTPException(422, "训练评估目标无效")
+            task["training_target"] = {"metric": target["metric"],
+                                       "direction": target["direction"],
+                                       "threshold": target["threshold"]}
+    elif task.get("training_evaluator") is not None or task.get("training_target") is not None:
+        raise HTTPException(422, "训练评估需要先配置训练入口")
     if runtime in ("c", "cpp"):
         for field in ("test_command", "hidden_test_command"):
             command = task.get(field)
@@ -839,7 +934,15 @@ def finalize_submission(sid, automatic=False, reason=None):
         return
     events = timeline(sid)
     result = json.loads(r["last_result"]) if r["last_result"] else None
-    score = score_session(events, result, r["notes"], task_for(r["task_id"], r["task_version"]))
+    task = task_for(r["task_id"], r["task_version"])
+    benchmark = None
+    if (task.get("training_target") or {}).get("metric") == "benchmark_score":
+        with db() as conn:
+            benchmark = conn.execute("""SELECT id,evaluation FROM training_jobs
+                WHERE session_id=? AND revision=? AND state='completed'
+                ORDER BY finished_at DESC,created_at DESC,id DESC LIMIT 1""",
+                (sid, r["revision"])).fetchone()
+    score = score_session(events, result, r["notes"], task, benchmark)
     submission = {"at": now(), "score": score, "automatic": automatic, "reason": reason}
     signed = json.dumps(submission, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     submission["integrity_signature"] = hmac.new(APP_SECRET, f"{sid}\n{signed}".encode(), hashlib.sha256).hexdigest()
@@ -888,6 +991,16 @@ def session_view(sid, *, candidate=False):
     events = timeline(sid)
     ai_used = sum(1 for item in events if item["type"] == "agent_prompt")
     submission = json.loads(r["submission"]) if r["submission"] else None
+    with db() as conn:
+        training_row = conn.execute("""SELECT id,backend,state,metrics,evaluation,target_passed,artifacts
+            FROM training_jobs WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1""", (sid,)).fetchone()
+    training_summary = None if not training_row else {
+        "id": training_row["id"], "backend": training_row["backend"], "state": training_row["state"],
+        "metrics": json.loads(training_row["metrics"]) if training_row["metrics"] else None,
+        "evaluation": json.loads(training_row["evaluation"]) if training_row["evaluation"] else None,
+        "target_passed": None if training_row["target_passed"] is None else bool(training_row["target_passed"]),
+        "artifacts": json.loads(training_row["artifacts"]),
+    }
     submission_integrity = True
     if submission:
         signature = submission.pop("integrity_signature", None)
@@ -921,6 +1034,7 @@ def session_view(sid, *, candidate=False):
         "revision": r["revision"], "auto_submitted": bool(r["auto_submitted"]),
         "files": files, "directories": json.loads(r["workspace_dirs"] or "[]"), "notes": r["notes"],
         "last_result": json.loads(r["last_result"]) if r["last_result"] else None,
+        "training_summary": training_summary,
         "submission": submission,
         "manual_grade": manual_grade,
         "diff": "\n".join(edits), "events": events,
@@ -1091,7 +1205,11 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/auth/me")
 def me(request: Request):
-    return public_user(current_user(request))
+    from ssh_pool import permitted
+    user = public_user(current_user(request))
+    if permitted(user):
+        user["ssh_admin"] = True
+    return user
 
 
 @app.put("/api/auth/locale")
@@ -1147,12 +1265,12 @@ def create_backup(request: Request):
         payload = {}
         with db() as conn:
             for table in ("users", "auth_sessions", "question_tasks", "question_task_versions",
-                          "sessions", "events", "test_jobs"):
+                          "sessions", "events", "test_jobs", "training_jobs", "training_workers"):
                 payload[table] = list(conn.execute(f"SELECT * FROM {table}").fetchall())
         target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         target.chmod(0o600)
         return {"ok": True, "file": target.name, "bytes": target.stat().st_size,
-                "note": "生产环境还应配置 pg_dump 和异地备份"}
+                "note": "生产环境还应配置 pg_dump、training_artifacts 目录与异地备份"}
     target = backup_dir / f"exam-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.db"
     source = db()
     destination = sqlite3.connect(target)
@@ -1162,7 +1280,8 @@ def create_backup(request: Request):
         destination.close()
         source.close()
     target.chmod(0o600)
-    return {"ok": True, "file": target.name, "bytes": target.stat().st_size}
+    return {"ok": True, "file": target.name, "bytes": target.stat().st_size,
+            "note": "训练产物需另行备份 training_artifacts 目录"}
 
 
 def catalog_view(task):
@@ -2359,7 +2478,7 @@ def sign_payload(obj):
     return signed, hmac.new(APP_SECRET, signed.encode(), hashlib.sha256).hexdigest()
 
 
-def score_session(events, result, notes, task):
+def score_session(events, result, notes, task, benchmark=None):
     """按 评分细则设计说明.md 的细则对一场考试做自动初评。
 
     评分维度（满分 100）：
@@ -2435,17 +2554,31 @@ def score_session(events, result, notes, task):
         "validation": validation, "convergence": convergence,
         **ai_details,
     }
+    evidence = {}
+    if (task.get("training_target") or {}).get("metric") == "benchmark_score":
+        metrics = json.loads(benchmark["evaluation"] or "{}") if benchmark else {}
+        value = metrics.get("benchmark_score")
+        verified = isinstance(value, (int, float)) and 0 <= value <= 100
+        tests = round(20 * result_score / correctness_max, 1) if correctness_max == 50 else 0
+        performance = round(0.3 * value, 1) if verified else 0
+        visible_score = hidden_score = None
+        result_score, correctness_max = round(tests + performance, 1), 50
+        result_note = f"代码测试 {tests}/20 · 独立评估 {performance}/30"
+        if not verified:
+            result_note += "（提交版本无有效评估）"
+        evidence = {"benchmark": {"job_id": benchmark["id"] if benchmark else None,
+                                  "metrics": metrics, "points": performance, "tests": tests}}
     auto_subtotal = round((result_score or 0) + process_score + (agent_score or 0), 1)
     evaluated_max = correctness_max + 20 + (15 if agent_score is not None else 0)
     return {
         "result": result_score, "result_visible": visible_score, "result_hidden": hidden_score,
-        "result_note": result_note,
+        "result_note": result_note, **evidence,
         "process": process_score, "agent": agent_score,
         "quality": None, "quality_comment": None,
         "auto_subtotal": auto_subtotal, "max_auto": evaluated_max, "framework_auto_max": 85,
         "checklist": task.get("checklist", []),
         "details": details,
-        "remark": (
+        "remark": (result_note + "。仅采用提交版本最后一次成功的独立评估。过程20分、AI协作15分、工程质量15分。") if evidence else (
             "正确性：公开测试 20 分（验收基线）+ 隐藏测试 30 分（泛化与鲁棒性），由 Docker 隔离执行。"
             "过程 20 分锚定事件时序（分析→复现→修改→验证→收敛），非字数开关。"
             "AI 协作 15 分仅计真实模型调用，并要求建议后验证、结果收敛。"
@@ -3197,3 +3330,7 @@ def abort_harness(run_id: str, request: Request):
     runner=_harness_get(run_id,request)
     if not runner.abort(): raise HTTPException(409,"coding harness 已经结束")
     return _harness_view(runner)
+
+
+from training import install_training_routes  # noqa: E402
+install_training_routes(app)

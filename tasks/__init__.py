@@ -40,8 +40,8 @@ def get_task(task_id):
 
 
 def public_task(task):
-    """可暴露给前端的题目副本：仅去除 `hidden_tests`。"""
-    return {k: v for k, v in task.items() if k != "hidden_tests"}
+    """可暴露给前端的题目副本，去除服务端评估材料。"""
+    return {k: v for k, v in task.items() if k not in {"hidden_tests", "training_evaluator"}}
 
 
 def recommend_tasks(role, task_list=None):

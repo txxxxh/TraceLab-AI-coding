@@ -70,3 +70,11 @@ test('formatTime returns the input unchanged for invalid dates', () => {
   assert.equal(formatTime('not-a-date'), 'not-a-date');
   assert.equal(formatTime(null), '');
 });
+
+test('GPU labels follow supported backends, not arbitrary tags', async () => {
+  const {gpuSupport, gpuBadge} = await import('../../static/lib/utils.mjs');
+  assert.equal(gpuSupport({tags:['cuda']}), '');
+  assert.equal(gpuBadge({training:{backends:['cpu']}}), '');
+  assert.equal(gpuSupport({training:{backends:['gpu']}}), 'GPUsupport · 仅 GPU');
+  assert.match(gpuBadge({training:{backends:['gpu','cpu']}}), /CPU\/GPU/);
+});

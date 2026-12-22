@@ -55,6 +55,13 @@ function renderDetail(){
   picker.onchange();
   $('liveNotes').textContent=selected.notes||'尚未填写分析笔记';$('liveChat').innerHTML=renderChat(events);
   const test=selected.last_result;$('liveTest').innerHTML=test?`<div class="test-result-title">${escapeHTML(test.summary)}</div>${escapeHTML(test.output||'没有详细输出')}`:'尚未运行测试';
+  $('trainingCard').classList.toggle('hidden',!selected.task.training);
+  const training=selected.training_summary;
+  const trainState={queued:'排队中',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已取消',timeout:'超时'};
+  const verified=training?.evaluation?Object.entries(training.evaluation).map(([k,v])=>`${escapeHTML(k)}: ${escapeHTML(v)}`).join(' · '):'尚无隐藏评估指标';
+  const target=training?.target_passed===null||training?.target_passed===undefined?'':training.target_passed?' · 达到目标':' · 未达到目标';
+  const files=(training?.artifacts||[]).map(name=>`<a href="/api/sessions/${encodeURIComponent(selected.id)}/training/${encodeURIComponent(training.id)}/artifacts/${encodeURIComponent(name)}">下载 ${escapeHTML(name)}</a>`).join(' · ');
+  $('liveTraining').innerHTML=training?`${escapeHTML(trainState[training.state]||training.state)} · ${escapeHTML(training.backend.toUpperCase())}<br>${verified}${target}<br>${files}`:'尚未运行训练';
   $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);$('examinerReport').innerHTML=renderReport(selected);
   const gradeBtn=$('gradeSubmit');if(gradeBtn)gradeBtn.onclick=gradeQuality;
   $('codeSync').textContent=`已同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
@@ -66,10 +73,10 @@ function renderTaskPreview(task){
   if(!task){$('taskPreview').textContent='题库暂无题目';return;}
   const projectInfo=task.repository?'工程题 · '+task.file_count+' 个文件 · 建议 '+task.duration_minutes+' 分钟':'';
   const typeLabel=task.type==='bug-fix'?'Bug 修复':task.type==='feature'?'功能实现':task.type==='algorithm'?'算法':task.type;
-  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(projectInfo)}</p><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
+  $('taskPreview').innerHTML=`<div class="preview-head"><strong>${escapeHTML(task.title)}</strong><span>${escapeHTML(task.level)} ${TraceLabUtils.gpuBadge(task)} · ${escapeHTML(typeLabel)} · ${escapeHTML(task.role)}</span></div><p>${escapeHTML(projectInfo)}</p><p>${escapeHTML(task.description)}</p><div class="preview-chips">${(task.checklist||[]).map(c=>`<span class="chip">${escapeHTML(c)}</span>`).join('')}</div>`;
 }
 function fillTaskSelect(list,recommended){
-  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
+  $('taskSelect').innerHTML=list.length?list.map(t=>`<option value="${escapeHTML(t.id)}">【${escapeHTML(t.level)}${TraceLabUtils.gpuSupport(t)?' · GPUsupport':''}】${escapeHTML(t.title)}${recommended?' · 岗位匹配':''}</option>`).join(''):'<option value="">该岗位暂无题目</option>';
   renderTaskPreview(list[0]);
 }
 function fillRoleSelect(list){
@@ -105,5 +112,5 @@ async function refresh(){
   catch(e){setSyncError('同步失败');}finally{refreshing=false;}
 }
 function setup(){document.querySelectorAll('.candidate-filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('.candidate-filters button').forEach(x=>x.classList.toggle('active',x===b));renderList();});document.querySelectorAll('.monitor-tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.monitor-tabs button').forEach(x=>x.classList.toggle('active',x===b));['live','evidence','report'].forEach(name=>$(name+'Tab').classList.toggle('hidden',name!==b.dataset.tab));});$('openCreateExam').onclick=openCreateDialog;$('closeCreateExam').onclick=closeCreateDialog;$('cancelCreateExam').onclick=closeCreateDialog;$('createExam').onclick=createExam;$('roleSelect').onchange=applyRoleRecommendation;$('taskSelect').onchange=()=>{const id=$('taskSelect').value;const task=tasks.find(t=>t.id===id);renderTaskPreview(task);};$('finishCreateExam').onclick=()=>$('examCreatedOverlay').classList.add('hidden');$('copyExamCode').onclick=async()=>{try{await navigator.clipboard.writeText($('createdExamCode').textContent);$('copyExamCode').textContent='已复制';}catch(e){$('copyExamCode').textContent='请手动复制';}};$('openCandidates').onclick=openCandidateRecords;$('closeCandidates').onclick=()=>$('candidateRecordsOverlay').classList.add('hidden');$('examinerLogout').onclick=async()=>{await api('/auth/logout',{method:'POST'});location.href='/login';};setInterval(refresh,2000);setInterval(()=>{if(selected)renderDetail();},1000);refresh();}
-async function boot(){const user=await api('/auth/me');await window.TraceI18n?.setLocale(user.locale,false);$('examinerName').textContent=user.display_name;$('examinerUsername').textContent='@'+user.username;setup();}
+async function boot(){const user=await api('/auth/me');$('sshAdmin').classList.toggle('hidden',!user.ssh_admin);await window.TraceI18n?.setLocale(user.locale,false);$('examinerName').textContent=user.display_name;$('examinerUsername').textContent='@'+user.username;setup();}
 boot();

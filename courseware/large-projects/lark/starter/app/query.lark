@@ -1,0 +1,6 @@
+start: "SELECT"i projection ("," projection)* "FROM"i NAME
+projection: column "AS"i NAME
+column: NAME "." NAME
+%import common.CNAME -> NAME
+%import common.WS
+%ignore WS

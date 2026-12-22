@@ -7,10 +7,11 @@
   <title>TraceLab · 编程考试</title>
   <link rel="stylesheet" href="/static/style.css?v=20261216-6" />
   <link rel="stylesheet" href="/static/candidate-completion.css?v=20261104-3" />
-  <link rel="stylesheet" href="/static/candidate-layout.css?v=20261104-4" />
+  <link rel="stylesheet" href="/static/candidate-layout.css?v=20261213-1" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261122-1" />
   <link rel="stylesheet" href="/static/accounts.css?v=20261217-2" />
   <link rel="stylesheet" href="/static/candidate-workbench.css?v=20261214-2" />
+  <link rel="stylesheet" href="/static/training-labels.css?v=20261222-1" />
 </head>
 <body>
   <section class="entry-screen" id="welcomeOverlay">
@@ -72,6 +73,12 @@
         <div class="diff-surface hidden" id="diffSurface" aria-label="AI 代码变更对比"></div>
         <div class="editor-toolbar"><button id="runTestsBtn" class="primary-btn">运行测试</button><button id="toggleTerminalBtn" type="button">终端</button><button id="viewDiffBtn">查看 Diff</button><button id="viewVersionsBtn">代码历史</button><span id="testMiniState">尚未执行测试</span></div>
         <div id="testConsole" class="test-console hidden"><div class="terminal-top"><span>测试输出</span><button id="closeConsole">关闭</button></div><div id="testSummary" class="terminal-summary">等待运行...</div><pre id="testOutput"></pre></div>
+        <div id="trainingPanel" class="training-panel hidden">
+          <div class="training-head"><strong>模型训练</strong><select id="trainBackend" aria-label="训练后端"></select><button id="trainStartBtn">开始训练</button><button id="trainCancelBtn" class="hidden">取消训练</button><span id="trainState">尚未运行</span></div>
+          <div id="trainMetrics" class="training-metrics"></div>
+          <pre id="trainLogs" aria-label="训练日志"></pre>
+          <div id="trainArtifacts" class="training-artifacts"></div>
+        </div>
         <section id="terminalPanel" class="terminal-panel hidden" aria-label="隔离终端">
           <div class="terminal-panel-head"><strong>终端</strong><span>Docker 隔离环境 · 当前工作区快照</span><div><button id="clearTerminal" type="button">清空</button><button id="closeTerminal" type="button" aria-label="关闭终端">×</button></div></div>
           <pre id="terminalOutput" class="terminal-output" aria-live="polite">可输入 ls、python app/factors.py 或 python -m unittest discover -s tests -v。每条命令在独立容器中运行，文件改动请在左侧编辑器保存。</pre>
@@ -98,11 +105,11 @@
           <li>修改代码，等待自动保存。可以向 AI 提问。</li>
           <li>点击“运行测试”，在“分析记录”中写下结果。</li>
           <li>点击右上角“提交模拟考试”，完成后可返回入口再练一次。</li></ol>
-        </section><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><div id="taskRequirements" class="task-requirements"></div></div></div>
+        </section><h2 id="taskDialogTitle">—</h2><p id="taskDesc">—</p><details id="trainingGuide" class="training-guide" hidden><summary>数据来源、获取方式与参考方法</summary><pre id="trainingReadme"></pre></details><div id="taskRequirements" class="task-requirements"></div></div></div>
   <div class="dialog-overlay hidden" id="confirmOverlay"><div class="confirm-dialog"><h3 id="confirmTitle">确认提交考试？</h3><p id="confirmMessage">提交后不可继续修改代码。</p><div><button class="secondary-btn" id="cancelConfirm">取消</button><button class="primary-btn" id="acceptConfirm">确认</button></div></div></div>
   <div class="dialog-overlay hidden" id="historyOverlay"><div class="history-dialog"><div class="history-head"><div><small>MY EXAMS</small><h2>我的考试</h2></div><button id="closeHistory">关闭</button></div><div id="historyFilters"><button data-filter="all">全部</button><button data-filter="open">未完成</button><button data-filter="submitted">已完成</button><button data-filter="expired">已过期</button></div><div id="historyList" class="history-list"></div></div></div>
   <div class="dialog-overlay hidden" id="versionsOverlay"><div class="history-dialog version-dialog"><div class="history-head"><div><small>GIT HISTORY</small><h2>代码历史</h2></div><div class="history-actions" style="display:flex;gap:8px;align-items:center;"><button id="restoreVersionBtn" class="primary-btn" type="button">恢复此版本</button><button id="closeVersions" type="button">关闭</button></div></div><div class="version-layout"><div id="versionList" class="version-list"></div><pre id="versionCode" class="version-code">选择一个版本查看代码</pre></div></div></div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261203-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261217-2"></script>
+  <script src="/static/i18n.js?v=20261122-1"></script><script src="/static/lib/utils.js?v=20261222-1"></script><script src="/static/lib/queue.js?v=20261203-1"></script><script src="/static/app.js?v=20261222-ssh"></script>
 </body>
 </html>

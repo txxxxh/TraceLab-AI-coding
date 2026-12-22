@@ -70,6 +70,10 @@ class _RecordingConn:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
+        return self
+
+    def fetchone(self):
+        return None
 
     def __enter__(self):
         return self
