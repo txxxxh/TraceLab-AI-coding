@@ -30,11 +30,12 @@ def _tree_digest(root: Path) -> dict[str, str]:
 
 
 @pytest.fixture(scope="session")
-def isolated_app():
+def isolated_app(tmp_path_factory):
     """Import the server once with temporary storage and local dependencies."""
     data_before = _tree_digest(FORMAL_DATA)
     try:
-        with tempfile.TemporaryDirectory(prefix="tracelab-test-") as root, pytest.MonkeyPatch.context() as env:
+        # Windows sandbox TEMP can exceed Git's path limit for nested session repos.
+        with tempfile.TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as root, pytest.MonkeyPatch.context() as env:
             env.setenv("DATABASE_PATH", str(Path(root) / "exam.db"))
             for name in (
                 "DATABASE_URL", "REDIS_URL", "APP_SECRET", "AUTH_SECURE_COOKIE",
