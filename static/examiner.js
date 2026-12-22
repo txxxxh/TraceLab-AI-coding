@@ -44,8 +44,8 @@ function isEditingGradeForm(){
 function gradeQuality(){
   const input=$('qualityInput');
   if(!input)return;
-  const quality=parseQualityScore(input.value);
-  if(quality===null){alert('工程质量分须为 0–15 的整数');return;}
+  const quality=parseQualityScore(input.value, Number(input.max));
+  if(quality===null){alert(`人工评分须为 0–${input.max} 的整数`);return;}
   const comment=$('qualityComment')?.value||'';
   const btn=$('gradeSubmit');
   if(btn)btn.disabled=true;
@@ -76,8 +76,8 @@ function renderDetail(forceReport=false){
   const picker=$('liveFile');
   const previous=picker.dataset.session===selected.id?picker.value:'';
   picker.dataset.session=selected.id;
-  picker.hidden=!selected.task.repository;
-  const paths=Object.keys(selected.files).filter(path=>selected.task.editable.includes(path)||!(path in selected.task.starter));
+  picker.hidden=Object.keys(selected.files).length <= 1;
+  const paths=Object.keys(selected.files);
   picker.replaceChildren(...paths.map(path=>new Option(path,path)));
   picker.value=paths.includes(previous)?previous:selected.task.editable[0];
   picker.onchange=()=>{

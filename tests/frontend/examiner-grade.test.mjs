@@ -120,6 +120,7 @@ function setupExaminerHarness(initialSessions) {
       const cMatch = this._innerHTML.match(/id="qualityComment"[^>]*value="([^"]*)"/);
       if (qMatch) {
         const input = createElement('qualityInput');
+        input.max = this._innerHTML.match(/id="qualityInput"[^>]*max="(\d+)"/)[1];
         input.value = qMatch[1];
         input.defaultValue = qMatch[1];
         elements.set('qualityInput', input);
@@ -153,7 +154,7 @@ function setupExaminerHarness(initialSessions) {
   const fetch = async (url, options = {}) => {
     const method = (options.method || 'GET').toUpperCase();
     if (url === '/api/auth/me') {
-      return { ok: true, status: 200, json: async () => ({ display_name: '主考官', username: 'examiner', locale: 'zh-CN' }) };
+      return { ok: true, status: 200, json: async () => ({ display_name: '主考官', username: 'examiner', role: 'examiner', permissions: ['manage_exams','grade_exams','view_candidates'], locale: 'zh-CN' }) };
     }
     if (url === '/api/sessions' && method === 'GET') {
       return { ok: true, status: 200, json: async () => [...sessionsById.values()] };
@@ -288,5 +289,5 @@ test('examiner grade form rejects empty score input instead of saving 0', async 
   await flushMicrotasks();
 
   assert.equal(harness.gradeRequests.length, 0);
-  assert.deepEqual(harness.alerts, ['工程质量分须为 0–15 的整数']);
+  assert.deepEqual(harness.alerts, ['人工评分须为 0–15 的整数']);
 });

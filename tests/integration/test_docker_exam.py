@@ -77,7 +77,9 @@ def test_docker_exam(task_id, isolated_app, candidate_client, examiner_client, m
 
     submitted = candidate.post(url + "/submit").json()
     assert submitted["status"] == "submitted"
-    assert submitted["audit_integrity"] and submitted["submission_integrity"]
+    assert set(submitted) == {"status", "score", "final"}
+    review = examiner.get(url).json()
+    assert review["audit_integrity"] and review["submission_integrity"]
     graded = examiner.post(url + "/grade", json={"quality": 12, "comment": "通过"}).json()
     assert graded["manual_grade_integrity"]
     score = graded["submission"]["score"]

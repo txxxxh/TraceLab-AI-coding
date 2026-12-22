@@ -1,5 +1,6 @@
 """TraceLab AI Coding exam platform with SQLite/PostgreSQL and Redis fallback."""
 import ast
+from functools import lru_cache
 import asyncio
 import hashlib
 import hmac
@@ -254,8 +255,11 @@ def seed_task_bank(conn):
         timestamp = now()
         definition = json.dumps(task, ensure_ascii=False)
         existing = conn.execute(
-            "SELECT current_version FROM question_tasks WHERE task_id=?", (task_id,)
+            "SELECT current_version,active FROM question_tasks WHERE task_id=?", (task_id,)
         ).fetchone()
+        # Archived product assessments retain their original review rubric.
+        if existing and task_id.startswith("ai-pm-") and not existing["active"]:
+            continue
         if existing and task_id not in LEGACY_COURSE:
             current = conn.execute("""SELECT definition,created_by_user_id
                 FROM question_task_versions WHERE task_id=? AND version=?""",
@@ -545,7 +549,13 @@ def is_mock_task(task):
     return task["level"] == "初级"
 
 
-def task_catalog(include_archived=False, *, mock=False):
+@lru_cache(maxsize=128)
+def _catalog_summary(definition):
+    # Cache only the public listing. An edited definition gets a new cache key.
+    return catalog_view(json.loads(definition))
+
+
+def task_catalog(include_archived=False, *, mock=False, summary=False):
     query = """SELECT v.definition,v.version,t.active FROM question_tasks t
         JOIN question_task_versions v ON v.task_id=t.task_id AND v.version=t.current_version"""
     if not include_archived:
@@ -554,7 +564,8 @@ def task_catalog(include_archived=False, *, mock=False):
         rows = conn.execute(query).fetchall()
     tasks = []
     for row in rows:
-        task = json.loads(row["definition"])
+        task = (_catalog_summary(row["definition"]).copy() if summary
+                else json.loads(row["definition"]))
         task["version"] = row["version"]
         task["active"] = bool(row["active"])
         if mock is None or is_mock_task(task) == mock:
@@ -1455,7 +1466,7 @@ def tasks(request: Request, role: str | None = None, level: str | None = None, t
     user = current_user(request)
     if user["role"] != "candidate" and not can(user, "manage_tasks", "manage_exams", "grade_exams"):
         raise HTTPException(403, "当前账号没有题库访问权限")
-    result = task_catalog()
+    result = task_catalog(summary=True)
     if role:
         result = [t for t in result if t["role"] == role]
     if level:
@@ -1464,13 +1475,13 @@ def tasks(request: Request, role: str | None = None, level: str | None = None, t
         result = [t for t in result if t["type"] == type]
     if user["role"] == "candidate":
         return [{key: t[key] for key in ("id", "role", "level", "type", "version", "runtime", "image") if key in t} for t in result]
-    return [catalog_view(t) for t in result]
+    return result
 
 
 @app.get("/api/tasks/recommend")
 def recommend(request: Request, role: str = ""):
     require_permission(request, "manage_exams")
-    return recommend_tasks(role, [catalog_view(t) for t in task_catalog()])
+    return recommend_tasks(role, task_catalog(summary=True))
 
 
 @app.get("/api/admin/tasks")
@@ -2673,6 +2684,31 @@ def score_session(events, result, notes, task, benchmark=None):
     prompts = [e for e in events if e["type"] == "agent_prompt" and e["detail"].get("mode") == "live"]
     replies = [e for e in events if e["type"] == "agent_reply" and e["detail"].get("mode") == "live"]
     ai_eligible = agent_mode() == "live" or bool(prompts or replies)
+    if task.get("role") == "AI 产品经理":
+        has_real_test = bool(result and result.get("total") and not (edits and runs and edits[-1]["id"] > runs[-1]["id"]))
+        result_max, process_each, agent_use, agent_verify, quality_max = 30, 5, 2, 3, 50
+        process_max = 3 * process_each
+        agent_max = agent_use + agent_verify
+        result_score = round(result_max * result["passed"] / result["total"], 1) if has_real_test else None
+        # Observable evidence heuristics; not an assessment of cognitive ability.
+        details = {
+            "problem_analysis": process_each if len(notes.strip()) >= 30 else 0,
+            "reproduction": process_each if runs and edits and runs[0]["id"] < edits[0]["id"] and runs[0]["detail"].get("total") else 0,
+            "iterative_validation": process_each if (edits and any(e["id"] > edits[0]["id"] and e["detail"].get("total") for e in runs)) else 0,
+            "ai_use": agent_use if prompts and replies else 0,
+            "ai_verification": agent_verify if replies and any(e["id"] > replies[-1]["id"] and e["detail"].get("total") for e in runs) else 0,
+        }
+        process_score = details["problem_analysis"] + details["reproduction"] + details["iterative_validation"]
+        agent_score = details["ai_use"] + details["ai_verification"] if ai_eligible else None
+        evaluated_max = process_max + (result_max if result_score is not None else 0) + (agent_max if agent_score is not None else 0)
+        return {"checklist": task.get("checklist", []), "result": result_score, "process": process_score, "agent": agent_score,
+                "quality": None, "auto_subtotal": round((result_score or 0) + process_score + (agent_score or 0), 1),
+                "max_auto": evaluated_max, "framework_auto_max": result_max + process_max + agent_max,
+                "category_max": {"result": result_max, "process": process_max,
+                                 "agent": agent_max, "quality": quality_max},
+                "quality_label": "产品判断与方案质量",
+                "details": details,
+                "remark": "代码与过程自动分最多 50 分。产品判断人工评审 50 分：问题定义与业务目标 15 分、风险与取舍 15 分、证据与验证计划 10 分、方案可执行性与表达 10 分。考官须阅读全部工作区文件和分析笔记；自动分不得替代正式招聘判断。"}
 
     def ratio(e):
         d = e["detail"]
@@ -2777,19 +2813,22 @@ def submit(sid: str, request: Request):
 
 
 class ManualGrade(BaseModel):
-    quality: int = Field(ge=0, le=15)
+    quality: int = Field(ge=0, le=50)
     comment: str = Field(default="", max_length=2000)
 
 
 @app.post("/api/sessions/{sid}/grade")
 def grade_session(sid: str, data: ManualGrade, request: Request):
-    """考官人工复核工程质量（0–15 分），持久化并参与总分，HMAC 防篡改。"""
+    """按交卷时的评分规则复核工程质量或产品判断。"""
     examiner = require_permission(request, "grade_exams")
     r = row_or_404(sid)
     if r["is_mock"]:
         raise HTTPException(403, "模拟考试不参与正式考务和评分")
     if r["status"] != "submitted":
         raise HTTPException(409, "考试尚未提交，无法评分")
+    maximum = json.loads(r["submission"])["score"].get("category_max", {}).get("quality", 15)
+    if data.quality > maximum:
+        raise HTTPException(422, f"人工评分不得超过 {maximum} 分")
     grade = {"quality": data.quality, "comment": data.comment.strip(),
              "at": now(), "examiner_id": examiner["id"], "examiner_name": examiner["display_name"]}
     _, signature = sign_payload(grade)
