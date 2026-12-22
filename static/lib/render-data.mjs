@@ -9,4 +9,6 @@ export const renderChat = renderData.renderChat;
 export const renderTimeline = renderData.renderTimeline;
 export const renderDiff = renderData.renderDiff;
 export const renderReport = renderData.renderReport;
+export const parseQualityScore = renderData.parseQualityScore;
+export const shouldUpdateReport = renderData.shouldUpdateReport;
 export default renderData;

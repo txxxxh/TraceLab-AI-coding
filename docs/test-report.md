@@ -1,6 +1,6 @@
 # TraceLab 测试结果与覆盖率分析报告
 
-> 更新日期：2026-12-10
+> 更新日期：2026-12-19
 > 测试分支：`feature/test-automation`（基于最新 `main` `2e2852a`，与 `origin/main` 0 提交落后）
 > 运行环境：Windows 11 / Python 3.12.5 / pytest 8.4.2 / Node.js v24.14.0
 
@@ -20,9 +20,9 @@
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
 | 后端单元测试 + 集成/功能测试 + 夹具冒烟 | `python scripts/test.py coverage` | 90 | 90 | 0 | 0 | **92.01%**（门槛 80%） | ✅ 通过 |
 | 后端性能与并发测试 | `python scripts/test.py performance` | 5 | 5 | 0 | 0 | N/A（不开启覆盖率插桩） | ✅ 通过 |
-| 前端纯函数单元测试 | `python scripts/test.py frontend` / `npm run test:coverage` | 22 | 22 | 0 | 0 | **96.31%** 行 / **100%** 函数 | ✅ 通过 |
+| 前端单元测试与考官评分回归测试 | `python scripts/test.py frontend` / `npm run test:coverage` | 27 | 27 | 0 | 0 | **96.60%** 行 / **100%** 函数 | ✅ 通过 |
 | 静态语法与字节码检查 | `python scripts/test.py static` | — | — | — | — | `app.py`, `tasks/`, `tests/` | ✅ 通过 |
-| **合计** | `python scripts/test.py all` + `coverage` | **117** | **117** | **0** | **0** | **后端 92.01% / 前端 96.31%** | **✅ 全部通过** |
+| **合计** | `python scripts/test.py all` + `coverage` | **122** | **122** | **0** | **0** | **后端 92.01% / 前端 96.60%** | **✅ 全部通过** |
 
 ## 3. 各测试类型覆盖详情
 
@@ -79,7 +79,8 @@
 
 - `tests/frontend/queue.test.mjs`：队列状态文案映射（排队位置、运行中、空状态回退）
 - `tests/frontend/utils.test.mjs`：HTML XSS 转义、CSRF Cookie 解析、时间格式化、倒计时、草稿键
-- `tests/frontend/render-data.test.mjs`：事件时间线、对话气泡、代码 Diff 高亮、评分报告与完整性告警渲染
+- `tests/frontend/render-data.test.mjs`：事件时间线、对话气泡、代码 Diff 高亮、评分报告与完整性告警渲染、工程质量评分解析（`parseQualityScore`）与评分报告防误刷判定（`shouldUpdateReport`）
+- `tests/frontend/examiner-grade.test.mjs`：考官界面工程质量人工复核回归测试（验证 1s 计时刷新与 2s 轮询不再销毁/重置评分与评语输入框、连续加减至 6 分以上不回退、失焦与保存评分闭环、空分拦截及会话切换重置）
 
 ## 4. 测试覆盖率分析
 
@@ -102,9 +103,9 @@
 | 文件 | 行覆盖率 | 分支覆盖率 | 函数覆盖率 |
 | --- | ---: | ---: | ---: |
 | `static/lib/queue.js` / `queue.mjs` | 93.10% / 100.00% | 80.00% / 100.00% | 100.00% |
-| `static/lib/render-data.js` / `render-data.mjs` | 97.96% / 100.00% | 88.30% / 100.00% | 100.00% |
-| `static/lib/utils.js` / `utils.mjs` | 93.75% / 100.00% | 84.21% / 100.00% | 100.00% |
-| **前端总计** | **96.31%** | **86.67%** | **100.00%** |
+| `static/lib/render-data.js` / `render-data.mjs` | 98.25% / 100.00% | 91.15% / 100.00% | 100.00% |
+| `static/lib/utils.js` / `utils.mjs` | 93.75% / 100.00% | 86.49% / 100.00% | 100.00% |
+| **前端总计** | **96.60%** | **89.29%** | **100.00%** |
 
 > 说明：DOM 事件绑定层（`static/app.js`、`static/examiner.js`、`static/question-bank.js`）未引入浏览器 E2E 框架，核心纯逻辑与渲染函数已抽取至 `static/lib/` 接受 Node 单元测试验证。
 
