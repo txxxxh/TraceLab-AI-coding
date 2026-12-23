@@ -15,6 +15,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
+import model_manager
 from tasks import TASKS, get_task, public_task, recommend_tasks
 from harness import HarnessEvent, HarnessRunner, RunStatus, ScriptedModelController, TERMINAL_STATES
 
@@ -39,13 +41,23 @@ DEFAULT_LLM_MODEL = "qwen-flash"
 DEFAULT_LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 
-def llm_settings():
+def env_llm_settings():
     """Never include the key itself in API responses, events or logs."""
     return {
         "api_key": os.getenv("LLM_API_KEY", "").strip(),
         "model": os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL).strip() or DEFAULT_LLM_MODEL,
         "base_url": os.getenv("LLM_BASE_URL", DEFAULT_LLM_BASE_URL).strip().rstrip("/"),
     }
+
+
+def llm_settings():
+    return model_profiles.active() or env_llm_settings()
+
+
+def agent_status():
+    settings = llm_settings()
+    live = bool(settings["api_key"])
+    return {"agent_mode": "live" if live else "demo", "agent_model": settings["model"] if live else None}
 
 
 def agent_mode():
@@ -505,6 +517,7 @@ def setup_db():
 
 
 setup_db()
+model_profiles = model_manager.Profiles(db, APP_SECRET, USING_POSTGRES)
 
 
 TASK_TYPES = {"bug-fix", "feature", "algorithm"}
@@ -1038,8 +1051,7 @@ def session_view(sid, *, candidate=False):
         "submission": submission,
         "manual_grade": manual_grade,
         "diff": "\n".join(edits), "events": events,
-        "agent_mode": agent_mode(),
-        "agent_model": llm_settings()["model"] if agent_mode() == "live" else None,
+        **agent_status(),
         "docker_available": bool(shutil.which("docker")),
         "audit_integrity": verify_event_chain(sid),
         "submission_integrity": submission_integrity,
@@ -1209,6 +1221,8 @@ def me(request: Request):
     user = public_user(current_user(request))
     if permitted(user):
         user["ssh_admin"] = True
+    if model_manager.permitted(user):
+        user["model_admin"] = True
     return user
 
 
@@ -1251,8 +1265,7 @@ def health():
     return {"ok": True, "docker_available": bool(shutil.which("docker")),
             "database_backend": "postgresql" if USING_POSTGRES else "sqlite",
             "test_queue_backend": TEST_QUEUE_BACKEND,
-            "agent_mode": agent_mode(),
-            "agent_model": llm_settings()["model"] if agent_mode() == "live" else None}
+            **agent_status()}
 
 
 @app.post("/api/admin/backup")
@@ -1856,14 +1869,17 @@ def demo_agent_reply(prompt):
 
 def qwen_http_error_detail(status):
     explanations = {
-        400: "请求参数或模型名称有误，请检查 .env 的 LLM_MODEL。",
-        401: "API Key 错误，或 Key 与 API 地址的地域不匹配。",
-        402: "账号计费或余额存在问题，请检查百炼控制台。",
-        403: "该 Key 没有权限调用模型，请检查模型授权。",
-        404: "模型或接口地址不存在，请检查模型名称和 LLM_BASE_URL。",
+        400: "请检查请求参数和模型 ID。",
+        401: "请检查令牌、有效期及接口地域，或联系模型管理员。",
+        402: "请检查服务商账户余额。",
+        403: "没有模型访问权限，请检查授权。",
+        404: "请检查模型 ID 和 API 地址。",
         429: "请求过于频繁或触发限流，请稍后重试。",
     }
-    return f"千问 API 返回 {status}：{explanations.get(status, '请检查百炼控制台和模型配置。')}"
+    fallback = "请检查模型配置。"
+    if 300 <= status < 400:
+        fallback = "接口发生重定向，已停止请求。请检查登录状态或代理。"
+    return f"模型 API 返回 {status}：{explanations.get(status, fallback)}"
 
 
 def extract_token_usage(usage):
@@ -1889,27 +1905,19 @@ def sse_event(event_name, payload):
     return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def call_qwen(messages, max_tokens=900, json_mode=False):
+async def call_qwen(messages, max_tokens=900, json_mode=False, *, config=None):
     """Server-side OpenAI-compatible Chat Completions request (Qwen / DeepSeek).
 
     Deliberately no fallback to demo on API errors: failures are visible rather
     than being misrepresented as successful calls to a real model.
     """
-    config = llm_settings()
+    config = config or llm_settings()
     if not config["api_key"]:
-        raise HTTPException(400, "没有配置 API Key。请在项目根目录 .env 的 LLM_API_KEY 填入百炼密钥，然后重启服务。")
+        raise HTTPException(400, "未配置 API Key，请联系模型管理员。")
     headers = {"Authorization": f"Bearer {config['api_key']}"}
-    payload = {
-        "model": config["model"],
-        "temperature": 0.2 if json_mode else 0.3,
-        "max_tokens": max_tokens,
-        "stream": False,
-        "messages": messages,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+    payload, trust_env = model_manager.request_options(config, messages, max_tokens, False, json_mode)
     try:
-        async with httpx.AsyncClient(timeout=45.0, trust_env=True) as client:
+        async with httpx.AsyncClient(timeout=45.0, trust_env=trust_env, follow_redirects=False) as client:
             response = await client.post(config["base_url"] + "/chat/completions", headers=headers, json=payload)
             if json_mode and response.status_code == 400:
                 payload.pop("response_format", None)
@@ -1923,33 +1931,24 @@ async def call_qwen(messages, max_tokens=900, json_mode=False):
     except httpx.HTTPStatusError as exc:
         raise HTTPException(502, qwen_http_error_detail(exc.response.status_code)) from exc
     except httpx.TimeoutException as exc:
-        raise HTTPException(504, "千问 API 请求超时。请检查网络后重试。") from exc
-    except (httpx.RequestError, KeyError, IndexError, ValueError, TypeError) as exc:
+        raise HTTPException(504, "模型 API 请求超时。请检查网络后重试。") from exc
+    except (httpx.RequestError, AttributeError, KeyError, IndexError, ValueError, TypeError) as exc:
         # Never include provider response bodies, request headers or API key.
-        raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
+        raise HTTPException(502, "调用模型失败：请检查网络、模型名称和 API 地址。") from exc
 
 
-async def stream_qwen(messages, max_tokens=900, *, json_mode=False):
-    """Stream Server-Sent Events deltas from Bailian Chat Completions API."""
-    config = llm_settings()
+async def stream_qwen(messages, max_tokens=900, *, json_mode=False, config=None):
+    """Stream OpenAI-compatible chat deltas."""
+    config = config or llm_settings()
     if not config["api_key"]:
-        raise HTTPException(400, "没有配置 API Key。请在项目根目录 .env 的 LLM_API_KEY 填入百炼密钥，然后重启服务。")
+        raise HTTPException(400, "未配置 API Key，请联系模型管理员。")
     headers = {"Authorization": f"Bearer {config['api_key']}"}
-    payload = {
-        "model": config["model"],
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-        "messages": messages,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+    payload, trust_env = model_manager.request_options(config, messages, max_tokens, True, json_mode)
     char_limit = 48000 if json_mode else 10000
     total_chars = 0
     token_usage = {}
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, read=60.0), trust_env=True) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, read=60.0), trust_env=trust_env, follow_redirects=False) as client:
             async with client.stream("POST", config["base_url"] + "/chat/completions", headers=headers, json=payload) as response:
                 response.raise_for_status()
                 async for raw_line in response.aiter_lines():
@@ -1979,10 +1978,10 @@ async def stream_qwen(messages, max_tokens=900, *, json_mode=False):
     except httpx.HTTPStatusError as exc:
         raise HTTPException(502, qwen_http_error_detail(exc.response.status_code)) from exc
     except httpx.TimeoutException as exc:
-        raise HTTPException(504, "千问 API 请求超时。请检查网络后重试。") from exc
-    except (httpx.RequestError, KeyError, IndexError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(504, "模型 API 请求超时。请检查网络后重试。") from exc
+    except (httpx.RequestError, AttributeError, KeyError, IndexError, ValueError, TypeError, json.JSONDecodeError) as exc:
         # Never include provider response bodies, request headers or API key.
-        raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。") from exc
+        raise HTTPException(502, "调用模型失败：请检查网络、模型名称和 API 地址。") from exc
 
 
 async def stream_demo_agent_reply(prompt):
@@ -2007,10 +2006,12 @@ async def stream_live_agent_reply(prompt, code, notes, task):
 async def check_llm_connection(request: Request):
     """Small paid live API call to verify key, endpoint and model."""
     require_role(request, "candidate")
-    if agent_mode() != "live":
-        raise HTTPException(400, "尚未配置 API Key：请编辑根目录 .env，并重启后再检测。")
-    _, usage = await call_qwen([{"role": "user", "content": "请只回复：连接成功"}], max_tokens=24)
-    return {"ok": True, "model": llm_settings()["model"], "usage": usage}
+    config = llm_settings()
+    if not config["api_key"]:
+        raise HTTPException(400, "尚未配置 API Key。请联系管理员在模型管理页或 .env 中配置。")
+    limit = 256 if config["base_url"] == model_manager.CAMPUS["base_url"] else 24
+    _, usage = await call_qwen([{"role": "user", "content": "请只回复：连接成功"}], max_tokens=limit, config=config)
+    return {"ok": True, "model": config["model"], "usage": usage}
 
 
 @app.post("/api/sessions/{sid}/agent")
@@ -2070,7 +2071,7 @@ async def ask_agent_stream(sid: str, data: AgentPrompt, request: Request):
                     usage = value
             answer = "".join(chunks)
             if not answer.strip():
-                raise HTTPException(502, "调用千问失败：请检查网络、模型名称和 API 地址。")
+                raise HTTPException(502, "调用模型失败：请检查网络、模型名称和 API 地址。")
             with db() as conn:
                 event(conn, sid, "agent_reply", {"answer": answer, "mode": mode,
                                                  "model": model, "usage": usage})
@@ -2647,7 +2648,7 @@ def start_deadline_sweeper():
             DEADLINE_SWEEPER_STARTED = True
 
 class QwenModelController:
-    """用真实模型（百炼 Qwen）驱动 harness：每步根据用户指令、题目、工作区与历史返回一个结构化动作。"""
+    """用当前启用的模型驱动 harness：每步根据用户指令、题目、工作区与历史返回一个结构化动作。"""
     ACTION_SCHEMA = (
         "可用动作（每步只输出一个合法 JSON 对象，不要输出 JSON 以外的文字）：\n"
         '{"action":"list_files","arguments":{}}\n'
@@ -3074,7 +3075,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
     task_obj = task_for(r["task_id"], r["task_version"])
     mode = agent_mode()
     if data.intent == "edit" and mode != "live":
-        raise HTTPException(409, "直接改码需要配置千问 API Key")
+        raise HTTPException(409, "直接改码需要配置模型 API Key")
     model = llm_settings()["model"] if mode == "live" else None
     with db() as conn:
         event(conn, sid, "agent_prompt", {"prompt": data.prompt, "mode": mode, "intent": data.intent})
@@ -3334,3 +3335,4 @@ def abort_harness(run_id: str, request: Request):
 
 from training import install_training_routes  # noqa: E402
 install_training_routes(app)
+model_manager.install_routes(app, sys.modules[__name__], model_profiles)
