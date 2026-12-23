@@ -146,12 +146,25 @@ def test_tasks_endpoint_returns_multiple_and_no_hidden_tests(candidate_client):
     client = candidate_client["client"]
     tasks = client.get("/api/tasks").json()
     assert len(tasks) >= 11 and all(t["level"] != "初级" for t in tasks)
-    assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"}
+    assert {t["role"] for t in tasks} == {"前端工程师", "后端工程师", "LLM 工程师", "Research Scientist", "AI 产品经理"}
     for t in tasks:
         assert "hidden_tests" not in t
         assert t.get("id")
         assert not {"title", "starter", "description", "editable"}.intersection(t)
         assert t.get("type") in ("bug-fix", "feature", "algorithm")
+
+
+def test_product_review_uses_submitted_rubric(candidate_client, examiner_client):
+    examiner = examiner_client["client"]
+    student = candidate_client["client"]
+    exam = examiner.post("/api/exams", json={"task_id": "ai-pm-eval-release"}).json()
+    attempt = student.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()
+    url = "/api/sessions/" + attempt["id"]
+    result = student.post(url + "/submit").json()
+    assert examiner.post(url + "/grade", json={"quality": 51}).status_code == 422
+    graded = examiner.post(url + "/grade", json={"quality": 50})
+    assert graded.status_code == 200
+    assert student.get(url).json() == {"status": "submitted", "final": True, "score": result["score"] + 50}
 
 
 def test_manual_grade_flow_and_integrity(candidate_client, examiner_client):
@@ -233,7 +246,7 @@ def test_tasks_filter_by_role(candidate_client):
 
 def test_recommendation_strictly_filters_each_role(examiner_client):
     examiner = examiner_client["client"]
-    for role in ("前端工程师", "后端工程师", "LLM 工程师", "Research Scientist"):
+    for role in ("前端工程师", "后端工程师", "LLM 工程师", "Research Scientist", "AI 产品经理"):
         recs = examiner.get("/api/tasks/recommend", params={"role": role}).json()
         assert recs
         assert all(r["task"]["role"] == role for r in recs)

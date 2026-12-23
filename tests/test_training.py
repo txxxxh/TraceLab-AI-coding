@@ -5,21 +5,25 @@ from fastapi.testclient import TestClient  # noqa: E402
 from workers.train_worker import docker_command, safe_snapshot_path, evaluate_job  # noqa: E402
 
 
-def account(app, role, username):
+def account(app, role, username, admin=None):
     client = TestClient(app)
     response = client.post("/api/auth/register", json={
         "username": username, "display_name": username, "password": "secret88", "role": role,
     })
+    if role == "examiner":
+        assert response.status_code == 202, response.text
+        assert admin.patch(f"/api/admin/users/{response.json()['id']}", json={"status": "active"}).status_code == 200
+        response = client.post("/api/auth/login", json={"username": username, "password": "secret88"})
     assert response.status_code == 200, response.text
     client.headers["X-CSRF-Token"] = client.cookies.get("tracelab_csrf")
     return client
 
 
-def test_training_job_lifecycle_and_artifact_access(monkeypatch, isolated_app):
+def test_training_job_lifecycle_and_artifact_access(monkeypatch, isolated_app, admin_client):
     app = isolated_app.app
     token = "training-test-token-0123456789abcdef"
     monkeypatch.setenv("TRAIN_WORKER_TOKEN", token)
-    examiner = account(app, "examiner", "training_examiner")
+    examiner = account(app, "examiner", "training_examiner", admin_client)
     candidate = account(app, "candidate", "training_candidate")
     worker = TestClient(app)
     headers = {"Authorization": "Bearer " + token}

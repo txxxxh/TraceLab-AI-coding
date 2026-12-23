@@ -10,7 +10,7 @@ async function api(path,options={}){
   const response=await fetch('/api'+path,{...options,headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),...(options.headers||{})}});
   let body={};try{body=await response.json();}catch(_){}
   if(response.status===401){location.href='/login';throw new Error('请先登录');}
-  if(response.status===403){location.href='/examiner';throw new Error(body.detail||'无权访问');}
+  if(response.status===403){throw new Error(body.detail||'无权访问');}
   if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`请求失败：${response.status}`);
   return body;
 }
@@ -31,7 +31,8 @@ function renderEditor(task,isNew=false){
   $('editorState').textContent=isNew?'新建题目':task.active?'当前版本':'已归档';
   $('editorTitle').textContent=task.title||task.id;
   $('versionBadge').textContent=isNew?'首次保存将创建 v1':`当前版本 v${task.version}`;
-  $('archiveTask').disabled=isNew||!task.active;
+  $('archiveTask').disabled=isNew;
+  $('archiveTask').textContent=task.active?'归档':'恢复题目';
   $('downloadTask').disabled=false;
   $('newTask').disabled=false;
   setDirty(false);setMessage('');renderList();
@@ -68,9 +69,10 @@ async function saveTask(){
   }catch(error){setMessage(error.message);$('saveTask').disabled=false;}
 }
 async function archiveTask(){
-  if(!selected||creating||!selected.active)return;
-  if(!confirm(`归档「${selected.title}」？已创建的考试仍会保留此版本。`))return;
-  try{await api(`/admin/tasks/${encodeURIComponent(selected.id)}/archive`,{method:'POST'});await loadCatalog(selected.id);setMessage('题目已归档',true);}
+  if(!selected||creating)return;
+  const action=selected.active?'archive':'restore';
+  if(!confirm(`${selected.active?'归档':'恢复'}「${selected.title}」？已创建的考试仍会保留此版本。`))return;
+  try{await api(`/admin/tasks/${encodeURIComponent(selected.id)}/${action}`,{method:'POST'});await loadCatalog(selected.id);setMessage(action==='archive'?'题目已归档':'题目已恢复',true);}
   catch(error){setMessage(error.message);}
 }
 function downloadTask(){
@@ -88,4 +90,4 @@ $('saveTask').addEventListener('click',saveTask);
 $('archiveTask').addEventListener('click',archiveTask);
 $('downloadTask').addEventListener('click',downloadTask);
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-loadCatalog().catch(error=>setMessage(error.message));
+api('/auth/me').then(user=>{if(user.role==='admin'){$('bankHome').href='/admin';$('bankHome').textContent='管理员控制台';}}).then(()=>loadCatalog()).catch(error=>setMessage(error.message));

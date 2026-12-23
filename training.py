@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 
 class TrainingStart(BaseModel):
+    ssh_node: str | None = Field(default=None, pattern=r"^ssh-[0-9a-f]{20}$")
     backend: str = Field(pattern=r"^(cpu|gpu)$")
 
 
@@ -39,6 +40,9 @@ def install_training_routes(app):
     # Imported after app.py has registered its core routes and database helpers.
     import app as core
 
+    from ssh_pool import install_ssh_routes, is_node_id
+    available_ssh = install_ssh_routes(app, core)
+
     artifact_root = core.DB_PATH.parent / "training_artifacts"
     artifact_root.mkdir(parents=True, exist_ok=True)
     max_artifact_bytes = max(1, int(os.getenv("TRAIN_MAX_ARTIFACT_MB", "100"))) * 1024 * 1024
@@ -56,6 +60,11 @@ def install_training_routes(app):
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat(timespec="seconds")
         conn.execute("""UPDATE training_jobs SET state='failed',finished_at=?,error='Worker 心跳超时'
             WHERE state='running' AND heartbeat_at<?""", (core.now(), cutoff))
+        conn.execute("""UPDATE training_jobs SET state='failed',finished_at=?,error='SSH 节点已离线'
+                        WHERE state='queued' AND worker_id LIKE 'ssh-%' AND created_at<?
+                        AND NOT EXISTS (SELECT 1 FROM training_workers w
+                          WHERE w.id=training_jobs.worker_id AND w.last_seen>=?)""",
+                     (core.now(), cutoff, cutoff))
         queued = conn.execute("""SELECT id,session_id FROM training_jobs WHERE state='queued'""").fetchall()
         for job in queued:
             session = core.row_or_404(job["session_id"])
@@ -69,6 +78,7 @@ def install_training_routes(app):
             "state": row["state"], "created_at": row["created_at"],
             "started_at": row["started_at"], "finished_at": row["finished_at"],
             "revision": row["revision"], "logs": row["logs"],
+            "ssh_alias": json.loads(row["config"]).get("ssh_alias"),
             "metrics": json.loads(row["metrics"]) if row["metrics"] else None,
             "evaluation": json.loads(row["evaluation"]) if row["evaluation"] else None,
             "target_passed": None if row["target_passed"] is None else bool(row["target_passed"]),
@@ -88,10 +98,12 @@ def install_training_routes(app):
             raise HTTPException(409, "训练任务未由此 Worker 执行")
         return row
 
-    def available_backends(conn):
+    def available_workers(conn, task):
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(timespec="seconds")
-        rows = conn.execute("SELECT DISTINCT backend FROM training_workers WHERE last_seen>=?", (cutoff,)).fetchall()
-        return [r["backend"] for r in rows]
+        rows = conn.execute("SELECT id,backend FROM training_workers WHERE last_seen>=?", (cutoff,)).fetchall()
+        regular = sorted({r["backend"] for r in rows if not is_node_id(r["id"])})
+        ssh = available_ssh(task, {r["id"] for r in rows}) if task.get("training") else []
+        return regular, ssh
 
     @app.get("/api/sessions/{sid}/training")
     def list_training(sid: str, request: Request):
@@ -100,8 +112,8 @@ def install_training_routes(app):
         with core.db() as conn:
             reap_stale(conn)
             jobs = conn.execute("SELECT * FROM training_jobs WHERE session_id=? ORDER BY created_at DESC", (sid,)).fetchall()
-            available = available_backends(conn)
-        return {"config": task.get("training"), "available_backends": available,
+            available, ssh = available_workers(conn, task)
+        return {"config": task.get("training"), "available_backends": available, "ssh_nodes": ssh,
                 "jobs": [public_job(job) for job in jobs]}
 
     @app.post("/api/sessions/{sid}/training")
@@ -124,7 +136,11 @@ def install_training_routes(app):
             raise HTTPException(409, "考试剩余时间不足以开始训练")
         with core.db() as conn:
             reap_stale(conn)
-            if data.backend not in available_backends(conn):
+            available, ssh = available_workers(conn, task)
+            target = next((n for n in ssh if n["id"] == data.ssh_node and n["backend"] == data.backend), None)
+            if data.ssh_node and not target:
+                raise HTTPException(503, "SSH 节点离线或不支持本题")
+            if not target and data.backend not in available:
                 raise HTTPException(503, "所选训练 Worker 当前离线")
             count = conn.execute("SELECT COUNT(*) AS count FROM training_jobs WHERE session_id=?", (sid,)).fetchone()["count"]
             if count >= config["max_runs"]:
@@ -135,11 +151,13 @@ def install_training_routes(app):
                 raise HTTPException(409, "已有训练任务正在排队或执行")
             job_id = str(uuid.uuid4())
             run_config = {**config, "max_seconds": seconds}
+            if target:
+                run_config["ssh_alias"] = target["alias"]
             inserted = conn.execute("""INSERT INTO training_jobs
-                (id,session_id,backend,state,created_at,revision,snapshot,config)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                (id,session_id,backend,state,created_at,revision,snapshot,config,worker_id)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                 (job_id, sid, data.backend, "queued", core.now(), row["revision"], snapshot,
-                 json.dumps(run_config, ensure_ascii=False)))
+                 json.dumps(run_config, ensure_ascii=False), data.ssh_node))
             if inserted.rowcount != 1:
                 raise HTTPException(409, "已有训练任务正在排队或执行")
             core.event(conn, sid, "training_queued", {"job_id": job_id, "backend": data.backend,
@@ -200,7 +218,9 @@ def install_training_routes(app):
                 return {"job": None}
             for _ in range(3):
                 candidate = conn.execute("""SELECT * FROM training_jobs WHERE backend=? AND state='queued'
-                    ORDER BY created_at,id LIMIT 1""", (identity.backend,)).fetchone()
+                    AND (worker_id=? OR (worker_id IS NULL AND ?=1))
+                    ORDER BY created_at,id LIMIT 1""",
+                    (identity.backend, identity.worker_id, int(not is_node_id(identity.worker_id)))).fetchone()
                 if not candidate:
                     return {"job": None}
                 changed = conn.execute("""UPDATE training_jobs SET state='running',started_at=?,
