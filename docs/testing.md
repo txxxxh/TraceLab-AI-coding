@@ -10,6 +10,25 @@ TraceLab uses four automated test layers. The same Python entry point runs on Wi
 
 Docker, a Redis server, and an external LLM API are not required for the default test gate. Tests that need a real service must use the `real_service` marker and are excluded by default.
 
+## Docker exam acceptance
+
+With the development dependencies installed and Docker running in Linux container mode,
+run these commands from the repository root using the project Python environment.
+
+```sh
+docker build -t tracelab-python-runner:3.12-v1 -f runners/python/Dockerfile .
+docker build -t tracelab-gcc-runner:14-v1 runners/gcc
+docker pull node:22-slim
+python -m pytest -v -rs -m real_service
+python -m pytest -v -rs tests/unit/test_harness.py::test_runner_abort_in_docker
+```
+
+Check for skips when images or the Docker daemon are unavailable. The four
+exam cases use a temporary database and FastAPI clients. Each examiner creates
+a question and opens an exam. The candidate joins, requests a demo hint,
+saves code, runs public and hidden tests in Docker and submits. The examiner
+then grades the submission. These tests use no external model credentials.
+
 ## Install dependencies
 
 From the repository root, create or activate a virtual environment and install development dependencies.

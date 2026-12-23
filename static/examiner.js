@@ -7,10 +7,14 @@ let filter = 'all';
 let refreshing = false;
 let tasks = [];
 let allTasks = [];
+let permissions = new Set();
+const allowed = name => permissions.has(name);
+let lastReportSessionId = null;
+let lastReportHtml = '';
 
 const escapeHTML = window.TraceLabUtils.escapeHTML;
 function csrfToken(){return window.TraceLabUtils.parseCsrfToken(document.cookie);}
-async function api(path,options={}){const response=await fetch(API+path,{...options,headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),...(options.headers||{})}});let body={};try{body=await response.json();}catch(e){}if(response.status===401){location.href='/login';throw new Error('请先登录');}if(response.status===403&&body.detail!=='请求安全校验失败，请刷新页面后重试'){location.href='/';throw new Error(body.detail||'无权访问');}if(!response.ok)throw new Error(body.detail||`请求失败：${response.status}`);return body;}
+async function api(path,options={}){const response=await fetch(API+path,{...options,headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken(),...(options.headers||{})}});let body={};try{body=await response.json();}catch(e){}if(response.status===401){location.href='/login';throw new Error('请先登录');}if(!response.ok)throw new Error(body.detail||`请求失败：${response.status}`);return body;}
 const formatTime = window.TraceLabUtils.formatTime;
 function durationText(start,end){return window.TraceLabUtils.formatDuration(start, end);}
 const eventInfo = window.TraceLabRenderData.eventInfo;
@@ -18,6 +22,8 @@ const renderChat = window.TraceLabRenderData.renderChat;
 const renderTimeline = window.TraceLabRenderData.renderTimeline;
 const renderDiff = window.TraceLabRenderData.renderDiff;
 const renderReport = window.TraceLabRenderData.renderReport;
+const parseQualityScore = window.TraceLabRenderData.parseQualityScore;
+const shouldUpdateReport = window.TraceLabRenderData.shouldUpdateReport;
 
 function renderList(){
   const visible=sessions.filter(s=>filter==='all'||s.status===filter);
@@ -27,25 +33,51 @@ function renderList(){
   document.querySelectorAll('.candidate-item').forEach(button=>button.onclick=()=>selectSession(button.dataset.id));
 }
 
-function gradeQuality(){const input=$('qualityInput');if(!input)return;const quality=Number(input.value);if(!Number.isInteger(quality)||quality<0||quality>15){alert('工程质量分须为 0–15 的整数');return;}const comment=$('qualityComment')?.value||'';api(`/sessions/${encodeURIComponent(selectedId)}/grade`,{method:'POST',body:JSON.stringify({quality,comment})}).then(updated=>{selected=updated;renderDetail();}).catch(e=>alert(e.message));}
+function isEditingGradeForm(){
+  const input=$('qualityInput'),comment=$('qualityComment');
+  if(!input&&!comment)return false;
+  const active=document.activeElement;
+  if(active&&(active===input||active===comment))return true;
+  return Boolean((input&&input.value!==input.defaultValue)||(comment&&comment.value!==comment.defaultValue));
+}
 
-function renderDetail(){
-  if(!selected){$('noSelection').classList.remove('hidden');$('sessionDetail').classList.add('hidden');return;}
+function gradeQuality(){
+  const input=$('qualityInput');
+  if(!input)return;
+  const quality=parseQualityScore(input.value, Number(input.max));
+  if(quality===null){alert(`人工评分须为 0–${input.max} 的整数`);return;}
+  const comment=$('qualityComment')?.value||'';
+  const btn=$('gradeSubmit');
+  if(btn)btn.disabled=true;
+  api(`/sessions/${encodeURIComponent(selectedId)}/grade`,{method:'POST',body:JSON.stringify({quality,comment})})
+    .then(updated=>{selected=updated;renderDetail(true);})
+    .catch(e=>{if(btn)btn.disabled=false;alert(e.message);});
+}
+
+function updateElapsedTime(){
+  if(!selected)return;
+  const submitted=selected.status==='submitted',waiting=selected.status==='waiting';
+  $('elapsedTime').textContent=waiting?'等待加入':durationText(selected.started_at,submitted?selected.submission?.at:null);
+}
+
+function renderDetail(forceReport=false){
+  if(!selected){lastReportSessionId=null;lastReportHtml='';$('noSelection').classList.remove('hidden');$('sessionDetail').classList.add('hidden');return;}
   $('noSelection').classList.add('hidden');$('sessionDetail').classList.remove('hidden');
   const events=selected.events||[];const submitted=selected.status==='submitted';const waiting=selected.status==='waiting';
   $('candidateTitle').textContent=waiting?`考试入口 · ${selected.exam_code}`:selected.candidate_name;
   $('sessionMeta').textContent=`${selected.task.title} · 考试码 ${selected.exam_code||'历史会话'} · ${selected.duration_minutes} 分钟 · AI 上限 ${selected.ai_limit} 次`;
-  $('elapsedTime').textContent=waiting?'等待加入':durationText(selected.started_at,submitted?selected.submission?.at:null);
+  updateElapsedTime();
   $('detailStatus').textContent=window.TraceLabRenderData.detailStatusText(selected.status);$('detailStatus').classList.toggle('submitted',submitted||waiting);
   const controls=$('examControls');controls.innerHTML=waiting?'<button data-action="revoke" class="danger">撤销考试码</button>':selected.status==='active'?'<button data-action="pause">暂停</button><button data-action="extend">延时 10 分钟</button><button data-action="end" class="danger">结束考试</button>':selected.status==='paused'?'<button data-action="resume">继续</button><button data-action="extend">延时 10 分钟</button><button data-action="end" class="danger">结束考试</button>':'';
   controls.querySelectorAll('button').forEach(button=>button.onclick=()=>controlExam(button.dataset.action));
+  if(!allowed('manage_exams')) controls.replaceChildren();
   $('metricEvents').textContent=events.length;$('metricEdits').textContent=events.filter(e=>e.type==='code_edited').length;$('metricAI').textContent=`${selected.ai_used}/${selected.ai_limit}`;
   $('metricTests').textContent=selected.last_result?.total?`${selected.last_result.passed}/${selected.last_result.total}`:'未运行';
   const picker=$('liveFile');
   const previous=picker.dataset.session===selected.id?picker.value:'';
   picker.dataset.session=selected.id;
-  picker.hidden=!selected.task.repository;
-  const paths=Object.keys(selected.files).filter(path=>selected.task.editable.includes(path)||!(path in selected.task.starter));
+  picker.hidden=Object.keys(selected.files).length <= 1;
+  const paths=Object.keys(selected.files);
   picker.replaceChildren(...paths.map(path=>new Option(path,path)));
   picker.value=paths.includes(previous)?previous:selected.task.editable[0];
   picker.onchange=()=>{
@@ -62,8 +94,14 @@ function renderDetail(){
   const target=training?.target_passed===null||training?.target_passed===undefined?'':training.target_passed?' · 达到目标':' · 未达到目标';
   const files=(training?.artifacts||[]).map(name=>`<a href="/api/sessions/${encodeURIComponent(selected.id)}/training/${encodeURIComponent(training.id)}/artifacts/${encodeURIComponent(name)}">下载 ${escapeHTML(name)}</a>`).join(' · ');
   $('liveTraining').innerHTML=training?`${escapeHTML(trainState[training.state]||training.state)} · ${escapeHTML(training.backend.toUpperCase())}<br>${verified}${target}<br>${files}`:'尚未运行训练';
-  $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);$('examinerReport').innerHTML=renderReport(selected);
-  const gradeBtn=$('gradeSubmit');if(gradeBtn)gradeBtn.onclick=gradeQuality;
+  $('examinerTimeline').innerHTML=renderTimeline(events);$('examinerDiff').innerHTML=renderDiff(selected.diff);
+  const reportHtml=renderReport(selected);
+  if(shouldUpdateReport({prevSessionId:lastReportSessionId,nextSessionId:selected.id,prevHtml:lastReportHtml,nextHtml:reportHtml,editing:isEditingGradeForm(),force:forceReport})){
+    $('examinerReport').innerHTML=reportHtml;
+    lastReportSessionId=selected.id;
+    lastReportHtml=reportHtml;
+    const gradeBtn=$('gradeSubmit');if(gradeBtn){gradeBtn.onclick=gradeQuality;gradeBtn.disabled=!allowed('grade_exams');}
+  }
   $('codeSync').textContent=`已同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
 }
 
@@ -97,7 +135,7 @@ async function applyRoleRecommendation(){
   }catch(e){setSyncError('推荐加载失败');}
 }
 async function openCreateDialog(){
-  try{if(!allTasks.length){allTasks=await api('/tasks');fillRoleSelect(allTasks);}tasks=allTasks;$('roleSelect').value='';fillTaskSelect(tasks,false);const candidates=await api('/candidates');$('candidateSelect').innerHTML=candidates.map(c=>`<option value="${escapeHTML(c.id)}">${escapeHTML(c.display_name)} (@${escapeHTML(c.username)})</option>`).join('');$('createExamOverlay').classList.remove('hidden');}catch(e){setSyncError('题库或考生加载失败');}
+  try{if(!allTasks.length){allTasks=await api('/tasks');fillRoleSelect(allTasks);}tasks=allTasks;$('roleSelect').value='';fillTaskSelect(tasks,false);const candidates=await api('/candidates/eligible');$('candidateSelect').innerHTML=candidates.map(c=>`<option value="${escapeHTML(c.id)}">${escapeHTML(c.display_name)} (@${escapeHTML(c.username)})</option>`).join('');$('createExamOverlay').classList.remove('hidden');}catch(e){setSyncError('题库或考生加载失败');}
 }
 async function createExam(){const taskId=$('taskSelect').value;const selectedTask=tasks.find(task=>task.id===taskId);const duration=Number($('durationMinutes').value);const aiLimit=Number($('aiLimit').value);const candidateIds=[...$('candidateSelect').selectedOptions].map(o=>o.value);const validFrom=$('validFrom').value?new Date($('validFrom').value).toISOString():null;const validUntil=$('validUntil').value?new Date($('validUntil').value).toISOString():null;const maxAttempts=Number($('maxAttempts').value);const button=$('createExam');button.disabled=true;try{const exam=await api('/exams',{method:'POST',body:JSON.stringify({task_id:taskId,task_version:selectedTask?.version,duration_minutes:duration,ai_limit:aiLimit,candidate_user_ids:candidateIds,valid_from:validFrom,valid_until:validUntil,max_attempts:maxAttempts})});closeCreateDialog();$('createdExamCode').textContent=exam.exam_code;$('createdExamSummary').textContent=`${exam.task.title} · ${exam.duration_minutes} 分钟 · AI 最多 ${exam.ai_limit} 次`;$('examCreatedOverlay').classList.remove('hidden');selectedId=exam.id;await refresh();}catch(e){alert(e.message);}finally{button.disabled=false;}}
 async function controlExam(action){if(!selected)return;const labels={pause:'暂停',resume:'继续',revoke:'撤销',end:'结束',extend:'延时'};if(!confirm(`确认${labels[action]}该考试？`))return;try{selected=await api(`/exams/${selected.id}/control`,{method:'POST',body:JSON.stringify({action,minutes:action==='extend'?10:null})});await refresh();}catch(e){alert(e.message);}}
@@ -107,10 +145,11 @@ async function openCandidateRecords(){
   try{const users=await api('/candidates');$('candidateRecords').innerHTML=users.length?users.map(u=>`<section class="record-person"><div class="record-person-head"><span>${escapeHTML(u.display_name.slice(0,1))}</span><div><strong>${escapeHTML(u.display_name)}</strong><small>@${escapeHTML(u.username)} · ${u.attended?`参加 ${u.exam_count} 场考试`:'尚未参加考试'}</small></div></div><div class="record-exams">${u.exams.length?u.exams.map(e=>`<div><p><b>${escapeHTML(e.task_title)}</b><span>${escapeHTML(e.task_role)}</span></p><p><span>考试码 ${escapeHTML(e.exam_code||'—')}</span><em class="record-status ${e.status}">${e.status==='submitted'?'已提交':e.status==='active'?'进行中':'待开始'}</em></p></div>`).join(''):'<div class="record-empty">暂无考试记录</div>'}</div></section>`).join(''):'<div class="examiner-empty">暂无已注册考生</div>';}catch(e){$('candidateRecords').innerHTML=`<div class="examiner-empty">${escapeHTML(e.message)}</div>`;}
 }
 async function refresh(){
+  if(!allowed('manage_exams')&&!allowed('grade_exams'))return;
   if(refreshing)return;refreshing=true;
   try{sessions=await api('/sessions');document.querySelector('.sync-state').classList.remove('error');$('syncState').textContent='实时同步中';if(!selectedId&&sessions.length)selectedId=sessions[0].id;renderList();if(selectedId){const exists=sessions.some(s=>s.id===selectedId);if(!exists){selectedId=null;selected=null;}else selected=await api('/sessions/'+encodeURIComponent(selectedId));}renderDetail();}
   catch(e){setSyncError('同步失败');}finally{refreshing=false;}
 }
-function setup(){document.querySelectorAll('.candidate-filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('.candidate-filters button').forEach(x=>x.classList.toggle('active',x===b));renderList();});document.querySelectorAll('.monitor-tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.monitor-tabs button').forEach(x=>x.classList.toggle('active',x===b));['live','evidence','report'].forEach(name=>$(name+'Tab').classList.toggle('hidden',name!==b.dataset.tab));});$('openCreateExam').onclick=openCreateDialog;$('closeCreateExam').onclick=closeCreateDialog;$('cancelCreateExam').onclick=closeCreateDialog;$('createExam').onclick=createExam;$('roleSelect').onchange=applyRoleRecommendation;$('taskSelect').onchange=()=>{const id=$('taskSelect').value;const task=tasks.find(t=>t.id===id);renderTaskPreview(task);};$('finishCreateExam').onclick=()=>$('examCreatedOverlay').classList.add('hidden');$('copyExamCode').onclick=async()=>{try{await navigator.clipboard.writeText($('createdExamCode').textContent);$('copyExamCode').textContent='已复制';}catch(e){$('copyExamCode').textContent='请手动复制';}};$('openCandidates').onclick=openCandidateRecords;$('closeCandidates').onclick=()=>$('candidateRecordsOverlay').classList.add('hidden');$('examinerLogout').onclick=async()=>{await api('/auth/logout',{method:'POST'});location.href='/login';};setInterval(refresh,2000);setInterval(()=>{if(selected)renderDetail();},1000);refresh();}
-async function boot(){const user=await api('/auth/me');$('sshAdmin').classList.toggle('hidden',!user.ssh_admin);await window.TraceI18n?.setLocale(user.locale,false);$('examinerName').textContent=user.display_name;$('examinerUsername').textContent='@'+user.username;setup();}
+function setup(){document.querySelectorAll('.candidate-filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('.candidate-filters button').forEach(x=>x.classList.toggle('active',x===b));renderList();});document.querySelectorAll('.monitor-tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.monitor-tabs button').forEach(x=>x.classList.toggle('active',x===b));['live','evidence','report'].forEach(name=>$(name+'Tab').classList.toggle('hidden',name!==b.dataset.tab));});$('openCreateExam').onclick=openCreateDialog;$('closeCreateExam').onclick=closeCreateDialog;$('cancelCreateExam').onclick=closeCreateDialog;$('createExam').onclick=createExam;$('roleSelect').onchange=applyRoleRecommendation;$('taskSelect').onchange=()=>{const id=$('taskSelect').value;const task=tasks.find(t=>t.id===id);renderTaskPreview(task);};$('finishCreateExam').onclick=()=>$('examCreatedOverlay').classList.add('hidden');$('copyExamCode').onclick=async()=>{try{await navigator.clipboard.writeText($('createdExamCode').textContent);$('copyExamCode').textContent='已复制';}catch(e){$('copyExamCode').textContent='请手动复制';}};$('openCandidates').onclick=openCandidateRecords;$('closeCandidates').onclick=()=>$('candidateRecordsOverlay').classList.add('hidden');$('examinerLogout').onclick=async()=>{await api('/auth/logout',{method:'POST'});location.href='/login';};setInterval(refresh,2000);setInterval(updateElapsedTime,1000);refresh();}
+async function boot(){const user=await api('/auth/me');$('sshAdmin').classList.toggle('hidden',!user.ssh_admin);await window.TraceI18n?.setLocale(user.locale,false);permissions=new Set(user.permissions);$('examinerName').textContent=user.display_name;$('examinerUsername').textContent='@'+user.username;$('adminHome').classList.toggle('hidden',user.role!=='admin');$('openCandidates').classList.toggle('hidden',!allowed('view_candidates'));$('bankLink').classList.toggle('hidden',!allowed('manage_tasks'));$('openCreateExam').classList.toggle('hidden',!allowed('manage_exams'));if(!allowed('manage_exams')&&!allowed('grade_exams')){$('candidateList').textContent='当前账号未获考试查看权限';$('noSelection').querySelector('h2').textContent='暂无考试访问权限';$('noSelection').querySelector('p').textContent='请使用已授权的功能，或联系管理员。';$('syncState').textContent='已连接';}setup();}
 boot();

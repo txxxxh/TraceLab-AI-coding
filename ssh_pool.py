@@ -55,7 +55,7 @@ class Connection(BaseModel):
 
 def permitted(user):
     allowed = os.getenv("TRAIN_SSH_ADMIN_IDS", "").split(",")
-    return user["role"] == "examiner" and user["id"] in {x.strip() for x in allowed if x.strip()}
+    return user["role"] in ("admin", "examiner") and user["id"] in {x.strip() for x in allowed if x.strip()}
 
 
 def fingerprint(key):
@@ -235,7 +235,7 @@ def install_ssh_routes(app, core):
     lock = threading.Lock()
 
     def admin(request):
-        user = core.require_role(request, "examiner")
+        user = core.current_user(request)
         if not permitted(user):
             raise HTTPException(403, "当前账号没有 SSH 算力管理权限")
         if request.url.scheme != "https" and request.client.host not in ("127.0.0.1", "::1", "testclient"):
