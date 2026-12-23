@@ -23,6 +23,8 @@ ROLE_TYPE_PREF = {
 _TASKS = []
 for _mod in pkgutil.iter_modules(__path__):
     _m = importlib.import_module(f"{__name__}.{_mod.name}")
+    if hasattr(_m, "EXPERT_TASKS"):
+        _TASKS.extend(_m.EXPERT_TASKS)
     if hasattr(_m, "TASK"):
         _TASKS.append(_m.TASK)
 

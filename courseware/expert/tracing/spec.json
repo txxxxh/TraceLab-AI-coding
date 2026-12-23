@@ -1,0 +1,19 @@
+{
+  "title": "分布式调用追踪与并发上下文隔离",
+  "project": "MLflow",
+  "goal": "为同步函数、异步函数和生成器建立有父子关系的调用树，记录输入、输出、事件与评估反馈。支持采样、开关和多种导出目标。",
+  "challenge": "并发请求中父子关系可能串到另一条调用链。生成器提前终止、异常和嵌套调用都会改变结束时机，旧版数据还要能被读取。",
+  "track": "LLM 工程 · 可观测性",
+  "adaptation": "先交付进程内追踪、同步与异步隔离、序列化和内存导出四部分。其余导出接口以本地替身验收。完整范围适合多阶段项目。",
+  "extra_case": "并发运行两条各含嵌套工具调用的请求，取消其中一条，提前关闭另一个生成器。检查无串链、无悬挂节点、异常只记录一次、导出可重放。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "mlflow__mlflow.93dab383.test_assessment.df512d1b.lv1",
+  "base_commit": "93dab383a1a3fc9882ebc32283ad2a05d79ff70f",
+  "repo": "mlflow/mlflow",
+  "test_files": [
+    "tests/tracing/test_assessment.py"
+  ],
+  "count": 835,
+  "source_bytes": 12921025
+}

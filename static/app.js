@@ -226,17 +226,29 @@ function clock() {
   if(session.status==='paused'||left===0){$('sendPrompt').disabled=true;$('agentPrompt').disabled=true;$('analysisNotes').readOnly=true;$('runTestsBtn').disabled=true;$('trainStartBtn').disabled=true;document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=true);}
   if(left===0&&!deadlineRefreshBusy){deadlineRefreshBusy=true;refresh().finally(()=>deadlineRefreshBusy=false);}
 }
+async function refreshModel() {
+  if (!session || agentStreaming || document.hidden) return;
+  const id = session.id;
+  try {
+    const {agent_mode,agent_model} = await api('/health');
+    if (session?.id===id && (session.agent_mode!==agent_mode || session.agent_model!==agent_model)) {
+      Object.assign(session,{agent_mode,agent_model});
+      updateHeader();
+    }
+  } catch { /* Retry on the next poll without interrupting the editor. */ }
+}
 function updateHeader() {
   $('sessionLabel').textContent = session? `${session.candidate_name || '候选人'} · ${session.id.slice(0,8).toUpperCase()}` : '尚未开始';
   $('stateBadge').textContent = session?(session.status==='submitted'?'已提交':session.status==='paused'?'已暂停':'进行中'):'未开始';
   $('stateBadge').classList.toggle('done',Boolean(session && session.status==='submitted'));
   if(session){const typeLabel=session.task.type==='bug-fix'?'Bug 修复':session.task.type==='feature'?'功能实现':session.task.type==='algorithm'?'算法':String(session.task.type||'');$('taskDifficulty').textContent=`${session.task.role} · ${typeLabel} · ${session.task.level}${TraceLabUtils.gpuSupport(session.task)?' · GPUsupport':''}`;}
   $('modeIndicator').textContent = session?.agent_mode==='live'?'AI 已连接':'AI 模拟';
-  $('agentModeTag').textContent = session?`${session.agent_mode==='live'?(session.agent_model||'千问'):'模拟模式'} · ${session.ai_used}/${session.ai_limit}`:'—';
+  $('agentModeTag').textContent = session?`${session.agent_mode==='live'?(session.agent_model||'模型'):'模拟模式'} · ${session.ai_used}/${session.ai_limit}`:'—';
   $('checkLLM').disabled = session?.agent_mode!=='live';
-  if ($('llmCheckResult').dataset.mode !== session?.agent_mode) {
+  const currentModel = session?.agent_model || 'demo';
+  if ($('llmCheckResult').dataset.mode !== currentModel) {
     $('llmCheckResult').textContent = session?.agent_mode==='live'?'已配置（尚未验证）':'未填写 API Key，当前是模拟模式';
-    $('llmCheckResult').dataset.mode = session?.agent_mode || 'demo';
+    $('llmCheckResult').dataset.mode = currentModel;
   }
   $('newSession').disabled=agentStreaming;
   $('agentIntent').disabled=agentStreaming||session?.agent_mode!=='live';
@@ -264,8 +276,8 @@ function updateHeader() {
     $('readOnlyFlag').textContent=agentStreaming?'AI 执行中':editable?'可编辑':'只读';
     $('editorFoot').textContent=editable?'UTF-8 · 自动保存':currentFile.endsWith('.md')?'Markdown · 只读':'UTF-8 · 只读';
   }
-  $('newFolderBtn').disabled=locked;
-  $('newFileBtn').disabled=locked;
+  $('newFolderBtn').disabled=locked||session?.task?.level==='专家级';
+  $('newFileBtn').disabled=locked||session?.task?.level==='专家级';
   document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=locked||agentStreaming||session.ai_used>=session.ai_limit);
   clock();
 }
@@ -324,9 +336,11 @@ function renderTask(){
   $('taskRole').textContent=[session.task.role,session.task.level,support].filter(Boolean).join(' · ');
   const guide=$('trainingGuide');
   const readme=session.files?.['README.md'] || session.task.starter?.['README.md'];
-  guide.hidden=!(session.task.training && readme);
+  const expert=session.task.level==='专家级';
+  guide.hidden=!((session.task.training || expert) && readme);
+  guide.querySelector('summary').textContent=expert?'工程范围、依赖与验收要求':'数据来源、获取方式与参考方法';
   guide.open=false;
-  $('trainingReadme').textContent=guide.hidden?'':readme;
+  $('trainingReadme').textContent=guide.hidden?'':readme+(expert?'\n'+(session.files['docs/scope.md']||''):'');
 }
 function renderFileTree(){
   if(!session)return;
@@ -335,7 +349,7 @@ function renderFileTree(){
     path.toLowerCase().includes(query)||text.toLowerCase().includes(query))):session.files;
   const tree=$('fileTree');
   $('workspaceFileCount').textContent=String(Object.keys(files).length);
-  $('workspaceHint').textContent=`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
+  $('workspaceHint').textContent=session.task.level==='专家级'?'仅开放指定源码与报告，详见 docs/scope.md':`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
   const root={folders:new Map(),files:[]};
   const folderPaths=new Set(query?[]:(session.directories||[]));
   Object.keys(files).forEach(path=>{
@@ -383,8 +397,8 @@ function renderFileTree(){
     if(collapsed)foldedFolders.add(selectedFolder);else foldedFolders.delete(selectedFolder);
     button.querySelector('.folder-caret').textContent=collapsed?'▸':'▾';
   }));
-  $('newFolderBtn').disabled=session.status!=='active';
-  $('newFileBtn').disabled=session.status!=='active';
+  $('newFolderBtn').disabled=session.status!=='active'||session.task.level==='专家级';
+  $('newFileBtn').disabled=session.status!=='active'||session.task.level==='专家级';
 }
 function sourceRoot(){return session?.task?.editable?.[0]?.split('/')[0]||'app';}
 function isEditableFile(path){
@@ -418,7 +432,7 @@ function renderFile() {
 function updateMiniTest(){
   const r=session?.last_result;
   if (!r){$('testMiniState').textContent='尚未执行测试';return;}
-  const text=r.passed===null?'仅结构校验':`${r.passed}/${r.total} 测试通过`;
+  const text=r.status==='timeout'?'测试超时':r.status==='runner_error'?'评测环境异常':r.passed===null?'仅结构校验':`${r.passed}/${r.total} 测试通过`;
   $('testMiniState').textContent=text;
 }
 function drawChat(){
@@ -427,7 +441,7 @@ function drawChat(){
   if (!messages.length) {$('agentChat').innerHTML='<div class="chat-start"><strong>AI 助手</strong><p>可直接读取项目文件、修改源码并运行测试。输入指令后将自动执行 Agent Loop 直到完成。</p></div>';return;}
   $('agentChat').innerHTML=messages.map(ev=>{
     const isUser=ev.type==='agent_prompt';
-    const label=isUser?'YOU':ev.detail.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${escapeHTML(ev.detail.model || 'qwen-flash')}`;
+    const label=isUser?'YOU':ev.detail.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${escapeHTML(ev.detail.model || 'AI 助手')}`;
     const traceHtml=isUser?'':renderSavedStepsHtml(ev.detail);
     return `<div class="bubble ${isUser?'user':'bot'}"><div class="bubble-label">${label}</div>${traceHtml}<div class="bubble-body">${escapeHTML(isUser?ev.detail.prompt:ev.detail.answer)}</div></div>`;
   }).join('');
@@ -662,7 +676,7 @@ async function cancelTraining(){
   catch(e){notify('取消失败：'+e.message);}
 }
 function agentBubbleLabel(mode, model){
-  return mode==='demo'?'✦ DEMO AGENT':`✦ 千问 · ${model || 'qwen-flash'}`;
+  return mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${model || 'AI 助手'}`;
 }
 function appendStreamingBubbles(prompt){
   const chat=$('agentChat');
@@ -766,7 +780,7 @@ async function sendPrompt(){
   if(!session||session.status!=='active')return;
   const field=$('agentPrompt');const prompt=field.value.trim();if(!prompt)return;
   const intent=$('agentIntent').value;
-  if(intent==='edit'&&session.agent_mode!=='live'){notify('直接改码需要配置千问 API Key');return;}
+  if(intent==='edit'&&session.agent_mode!=='live'){notify('直接改码需要配置模型 API Key');return;}
   field.value='';agentStreaming=true;activeAgentRunId=null;agentStopping=false;updateHeader();
   const streamUI=appendStreamingBubbles(prompt);
   const preview=document.createElement('pre');
@@ -779,7 +793,7 @@ async function sendPrompt(){
     const stepLimit = session.task.repository ? 100 : 12;
     await consumeAgentStream(`/sessions/${session.id}/agent/loop`,{prompt,intent,max_steps:stepLimit},{
       onStart:(data)=>{
-        streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'qwen-flash'}`;
+        streamUI.labelEl.textContent=data.mode==='demo'?'✦ DEMO AGENT':`✦ Agent · ${data.model||'AI 助手'}`;
         activeAgentRunId=data.run_id||null;
         if(data.mode==='live'){
           streamUI.statusEl.classList.remove('hidden');
@@ -940,7 +954,7 @@ function setup(){
       const result=await api('/llm/check',{method:'POST'});
       const tokens=result.usage?.total_tokens;
       $('llmCheckResult').textContent=`连接成功 · ${result.model}${Number.isInteger(tokens)?` · ${tokens} tokens`:''}`;
-      notify('千问已真实连通，可以开始提问');
+      notify('模型已连通，可以开始提问');
     }catch(e){$('llmCheckResult').textContent='连接失败：'+e.message;notify('连接失败，请检查配置');}
     finally{button.disabled=session?.agent_mode!=='live';}
   });
@@ -994,6 +1008,8 @@ function setup(){
   $('acceptConfirm').addEventListener('click',()=>{$('confirmOverlay').classList.add('hidden');const fn=submitConfirmAction;submitConfirmAction=null;if(fn)fn();});
   setInterval(clock,1000);
   setInterval(refreshTraining,3000);
+  setInterval(refreshModel,15000);
+  window.addEventListener('focus',refreshModel);
 }
 async function boot(){
   setup();authUser=await api('/auth/me');

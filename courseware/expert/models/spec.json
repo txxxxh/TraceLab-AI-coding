@@ -1,0 +1,19 @@
+{
+  "title": "实验追踪与模型版本的双存储一致性",
+  "project": "MLflow",
+  "goal": "从客户端和便捷 API 创建、查询和管理模型记录。维护实验、运行、指标、参数和标签之间的关联，覆盖文件存储与 SQL 存储入口。",
+  "challenge": "同一个请求可能经过多层 API。需要保证模型状态、过滤排序、分页和错误语义在不同入口下保持一致。",
+  "track": "AI 平台 · 存储",
+  "adaptation": "预装 MLflow，开放客户端、文件存储与 SQL 存储的相关接口。分阶段实现模型创建、元数据、检索。SQL 后端限定为本地 SQLite。",
+  "extra_case": "同一批事件写入两个后端，重启后按同一条件分页，校验稳定顺序、边界记录和错误结果。另测批处理中出现非法参数时是否留下部分写入。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "mlflow__mlflow.93dab383.test_file_store_logged_model.a9596c54.lv1",
+  "base_commit": "93dab383a1a3fc9882ebc32283ad2a05d79ff70f",
+  "repo": "mlflow/mlflow",
+  "test_files": [
+    "tests/store/tracking/test_file_store_logged_model.py"
+  ],
+  "count": 887,
+  "source_bytes": 13819019
+}

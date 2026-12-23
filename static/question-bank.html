@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/examiner-base.css?v=20261104-2" />
   <link rel="stylesheet" href="/static/examiner.css?v=20261119-1" />
   <link rel="stylesheet" href="/static/question-bank.css?v=20261216-2" />
-  <link rel="stylesheet" href="/static/training-labels.css?v=20261222-1" />
+  <link rel="stylesheet" href="/static/training-labels.css?v=20261223-expert" />
 </head>
 <body class="examiner-body question-bank-body">
   <header class="examiner-topbar">
@@ -26,6 +26,7 @@
     <aside class="bank-list-panel">
       <div class="bank-list-heading"><div><span>QUESTION BANK</span><h1>题库</h1></div><strong id="taskCount">0</strong></div>
       <label class="bank-search-label" for="taskSearch">初级题仅供模拟考试，其余用于正式考试</label>
+      <select id="projectCategory" aria-label="题目分类"><option value="all">全部题目</option><option value="expert">专家级大型工程</option><option value="large">其他大型工程</option><option value="regular">其他题目</option></select>
       <input id="taskSearch" type="search" autocomplete="off" placeholder="名称、岗位或 ID" />
       <div id="taskList" class="bank-task-list" aria-live="polite"><p class="bank-empty">正在加载题库…</p></div>
     </aside>
@@ -40,7 +41,7 @@
       <div class="bank-editor-footer"><span>JSON · 隐藏测试仅考官可见</span><span id="saveState">未修改</span></div>
     </section>
   </main>
-  <script src="/static/lib/utils.js?v=20261222-1"></script>
-  <script src="/static/question-bank.js?v=20261222-1"></script>
+  <script src="/static/lib/utils.js?v=20261223-expert"></script>
+  <script src="/static/question-bank.js?v=20261223-expert"></script>
 </body>
 </html>

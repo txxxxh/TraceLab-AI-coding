@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
 from fastapi.testclient import TestClient
 
 
@@ -205,7 +207,8 @@ def test_concurrent_registration_same_username(isolated_app):
     ready = Barrier(2)
 
     def register(name):
-        with TestClient(isolated_app.app) as client:
+        # Avoid starting the application's deadline thread against the temporary database.
+        with closing(TestClient(isolated_app.app)) as client:
             ready.wait(timeout=5)
             return client.post("/api/auth/register", json={
                 "username": name, "display_name": name, "password": "Strong88", "role": "candidate",

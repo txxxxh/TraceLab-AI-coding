@@ -1,0 +1,20 @@
+{
+  "title": "多语种书目导入与字段关联",
+  "project": "Open Library",
+  "goal": "同一条日文或中文书目，用二进制 MARC 和 MARCXML 导入后，原文标题、转写标题和作者可能对不上。统一两种格式的读取接口，并把 880 字段关联回正确的书目实体。",
+  "challenge": "一条记录有多个作者时，必须按字段号和出现序号配对。还要处理只有原文出版地、存在多个控制字段、原文和转写副标题同时存在等情况。",
+  "track": "后端 · 数据处理",
+  "adaptation": "只开放书目解析子包。把其余依赖装进只读镜像，保留原始字段、作者与版本对象之间的接口。先复用上游 11 个待修复和 53 个回归用例。",
+  "extra_case": "把同一本书分别编码为二进制和 XML，交换两位作者的字段顺序，再加一个无配对的出版项。比较两次导入的标题、作者归属和出版地，检查原有别名是否被覆盖。",
+  "dataset": "ScaleAI/SWE-bench_Pro",
+  "dataset_revision": "2d52cb3df914a3fcf80c7f66738b3a88ae37fc50",
+  "instance_id": "instance_internetarchive__openlibrary-b67138b316b1e9c11df8a4a8391fe5cc8e75ff9f-ve8c8d62a2b60610a3c4631f5f23ed866bada9818",
+  "base_commit": "d8518f64d954113c9363335eb25201befa2de6f2",
+  "repo": "internetarchive/openlibrary",
+  "test_files": [
+    "openlibrary/catalog/marc/tests/test_marc_binary.py",
+    "openlibrary/catalog/marc/tests/test_parse.py"
+  ],
+  "count": 19,
+  "source_bytes": 119931
+}

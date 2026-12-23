@@ -1,0 +1,19 @@
+{
+  "title": "把 Rust 项目转换为 Meson 构建定义",
+  "project": "Meson",
+  "goal": "让 Meson 读懂 Cargo.toml、Cargo.lock 和工作区配置，识别依赖来源、版本范围、特性与按平台启用的条件，生成可供构建系统继续使用的结构化结果。",
+  "challenge": "版本约束和平台表达式分别有自己的语法。清单继承、依赖重命名和目标平台差异会同时影响最终依赖集合。",
+  "track": "开发工具 · 编译构建",
+  "adaptation": "以纯 Python 的清单转换和条件求值为主，提供锁文件与离线依赖目录。先验收生成的结构，完整 Rust 编译放进独立长任务。",
+  "extra_case": "同一工作区分别指定 Linux 和 Windows 目标，组合嵌套条件、冲突版本和重命名依赖。打乱清单条目后检查依赖选择是否稳定。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "mesonbuild__meson.f5d81d07.cargotests.8e49c2d0.lv1",
+  "base_commit": "f5d81d071e411618ca0c1ec270565aa6f4b12dbc",
+  "repo": "mesonbuild/meson",
+  "test_files": [
+    "unittests/cargotests.py"
+  ],
+  "count": 236,
+  "source_bytes": 3922194
+}

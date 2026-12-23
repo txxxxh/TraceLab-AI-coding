@@ -227,11 +227,14 @@ def test_runner_edit_file_partial_replace_and_errors(tmp_path):
 
 
 @pytest.mark.skipif(not _docker_ready(), reason="需要可用的 Docker 守护进程")
-def test_runner_abort_in_docker(tmp_path):
+def test_runner_abort_in_docker(tmp_path, monkeypatch):
+    # The session-scoped API fixture masks Docker in shutil.which.
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
     r = HarnessRunner(
         tmp_path,
         ScriptedModelController([{"action": "run_command", "arguments": {"command": ["python", "-c", "import time;time.sleep(5)"]}}]),
         command_timeout=10,
+        image="tracelab-python-runner:3.12-v1",
     )
     t = threading.Thread(target=r.run)
     t.start()

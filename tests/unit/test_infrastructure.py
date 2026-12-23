@@ -179,7 +179,8 @@ def test_isolated_tests_reports_timeout(isolated_app, monkeypatch):
 
     monkeypatch.setattr(isolated_app.subprocess, "run", timeout_run)
     result = isolated_app.isolated_tests(task, files)
-    assert result["status"] == "runner_error"
+    assert result["status"] == "timeout"
+    assert "18" in result["summary"]
     assert (result["passed"], result["total"]) == (0, 0)
 
 

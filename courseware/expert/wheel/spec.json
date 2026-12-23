@@ -1,0 +1,19 @@
+{
+  "title": "Python 构建配置、命令初始化和 Wheel 兼容标签",
+  "project": "Setuptools",
+  "goal": "恢复 pyproject.toml 配置应用、多个构建命令的初始状态和 Wheel ABI 标签选择，让同一套打包工具在不同解释器配置下生成正确结果。",
+  "challenge": "动态元数据、默认值与显式参数有优先级。兼容老接口的同时，还要避免全局状态污染下一次构建。",
+  "track": "工具链 · 包管理",
+  "adaptation": "提供解释器版本和平台变量夹具，先测构建配置与标签计算。保留两个最小包的真实离线构建，剥离需外部编译器的分支。",
+  "extra_case": "在同一进程中依次构建纯 Python 包和包含扩展元数据的包，再逆序运行。检查构建结果、元数据和标签是否依赖执行顺序。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "pypa__setuptools.d198e86f.test_bdist_wheel.51482fc6.lv1",
+  "base_commit": "d198e86f57231e83de87975c5c82bc40c196da79",
+  "repo": "pypa/setuptools",
+  "test_files": [
+    "setuptools/tests/test_bdist_wheel.py"
+  ],
+  "count": 288,
+  "source_bytes": 2436228
+}
