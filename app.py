@@ -1017,6 +1017,8 @@ def finalize_submission(sid, automatic=False, reason=None):
         return
     events = timeline(sid)
     result = json.loads(r["last_result"]) if r["last_result"] else None
+    if result and result.get("revision", r["revision"]) != r["revision"]:
+        result = None
     task = task_for(r["task_id"], r["task_version"])
     benchmark = None
     if (task.get("training_target") or {}).get("metric") == "benchmark_score":
@@ -2700,6 +2702,7 @@ def run_tests(sid: str, request: Request):
         TEST_QUEUE.release(sid)
     result["at"] = now()
     result["queue_wait_seconds"] = round(queue_wait, 2)
+    result["revision"] = r["revision"]
     with db() as conn:
         conn.execute("UPDATE sessions SET last_result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), sid))
         event(conn, sid, "tests_ran", {"status": result["status"], "passed": result["passed"],
@@ -2715,136 +2718,76 @@ def sign_payload(obj):
 
 
 def score_session(events, result, notes, task, benchmark=None):
-    """按 评分细则设计说明.md 的细则对一场考试做自动初评。
-
-    评分维度（满分 100）：
-    - result/result_visible/result_hidden：正确性 50（公开测试 20 + 隐藏测试 30）
-    - process：过程方法 20（分析→复现→修改→验证→收敛，锚定事件时序）
-    - agent：AI 协作 15（仅真实模型，考察"调用→验证→收敛"闭环）
-    - quality：工程质量 15，由考官人工复核（本函数恒为 None，见 /grade）
-    """
+    """新交卷统一采用 70/15/15；旧交卷沿用已签名的分数快照。"""
     runs = [e for e in events if e["type"] == "tests_ran"]
     edits = [e for e in events if e["type"] == "code_edited"]
-    prompts = [e for e in events if e["type"] == "agent_prompt" and e["detail"].get("mode") == "live"]
-    replies = [e for e in events if e["type"] == "agent_reply" and e["detail"].get("mode") == "live"]
-    ai_eligible = agent_mode() == "live" or bool(prompts or replies)
-    if task.get("role") == "AI 产品经理":
-        has_real_test = bool(result and result.get("total") and not (edits and runs and edits[-1]["id"] > runs[-1]["id"]))
-        result_max, process_each, agent_use, agent_verify, quality_max = 30, 5, 2, 3, 50
-        process_max = 3 * process_each
-        agent_max = agent_use + agent_verify
-        result_score = round(result_max * result["passed"] / result["total"], 1) if has_real_test else None
-        # Observable evidence heuristics; not an assessment of cognitive ability.
-        details = {
-            "problem_analysis": process_each if len(notes.strip()) >= 30 else 0,
-            "reproduction": process_each if runs and edits and runs[0]["id"] < edits[0]["id"] and runs[0]["detail"].get("total") else 0,
-            "iterative_validation": process_each if (edits and any(e["id"] > edits[0]["id"] and e["detail"].get("total") for e in runs)) else 0,
-            "ai_use": agent_use if prompts and replies else 0,
-            "ai_verification": agent_verify if replies and any(e["id"] > replies[-1]["id"] and e["detail"].get("total") for e in runs) else 0,
-        }
-        process_score = details["problem_analysis"] + details["reproduction"] + details["iterative_validation"]
-        agent_score = details["ai_use"] + details["ai_verification"] if ai_eligible else None
-        evaluated_max = process_max + (result_max if result_score is not None else 0) + (agent_max if agent_score is not None else 0)
-        return {"checklist": task.get("checklist", []), "result": result_score, "process": process_score, "agent": agent_score,
-                "quality": None, "auto_subtotal": round((result_score or 0) + process_score + (agent_score or 0), 1),
-                "max_auto": evaluated_max, "framework_auto_max": result_max + process_max + agent_max,
-                "category_max": {"result": result_max, "process": process_max,
-                                 "agent": agent_max, "quality": quality_max},
-                "quality_label": "产品判断与方案质量",
-                "details": details,
-                "remark": "代码与过程自动分最多 50 分。产品判断人工评审 50 分：问题定义与业务目标 15 分、风险与取舍 15 分、证据与验证计划 10 分、方案可执行性与表达 10 分。考官须阅读全部工作区文件和分析笔记；自动分不得替代正式招聘判断。"}
-
-    def ratio(e):
-        d = e["detail"]
-        return d.get("passed", 0) / d["total"] if d.get("total") else None
-
-    # ① 正确性：区分公开（验收基线）与隐藏（泛化/鲁棒性）测试。
-    visible_score = hidden_score = result_score = None
-    correctness_max = 0
     stale = bool(edits and runs and edits[-1]["id"] > runs[-1]["id"])
-    if stale:
-        # 最终代码在最后一次测试之后又被修改且未重新测试，不能据此判分。
-        result_note = "最终代码未运行测试，正确性待测"
-    elif result and result.get("total"):
-        vt, ht = result.get("visible_total"), result.get("hidden_total")
-        if vt and ht:
-            visible_score = round(20 * result.get("visible_passed", 0) / vt, 1)
-            hidden_score = round(30 * result.get("hidden_passed", 0) / ht, 1)
-            result_score = round(visible_score + hidden_score, 1)
-            correctness_max = 50
-            result_note = f"公开 {visible_score}/20 · 隐藏 {hidden_score}/30"
-        elif vt:
-            visible_score = round(20 * result.get("visible_passed", 0) / vt, 1)
-            result_score = visible_score
-            correctness_max = 20
-            result_note = "仅公开测试可执行，隐藏测试待测"
-        else:
-            result_score = round(50 * result.get("passed", 0) / result["total"], 1)
-            correctness_max = 50
-            result_note = "无公开/隐藏拆分，按合计 50 分计"
-    elif result and result.get("status") in ("syntax_error", "timeout"):
-        result_score = 0
-        correctness_max = 50
-        result_note = "代码语法错误/执行超时，正确性记 0 分"
-    else:
-        result_note = "Docker 不可用或未执行测试，正确性待测"
+    result = {} if stale else (result or {})
+    benchmark_task = (task.get("training_target") or {}).get("metric") == "benchmark_score"
+    error = result.get("status") in ("syntax_error", "timeout")
 
-    # ② 过程方法：锚定不可伪造的事件时序。
-    first_run = next((e for e in runs if ratio(e) is not None), None)
-    analysis = 5 if notes and len(notes.strip()) >= 12 else 0
-    reproduction = 5 if (first_run and edits and first_run["id"] < edits[0]["id"]) else 0
-    validation = 5 if (edits and any(e["id"] > edits[0]["id"] and ratio(e) is not None for e in runs)) else 0
-    valid_runs = [e for e in runs if ratio(e) is not None]
-    convergence = 5 if len(valid_runs) >= 2 and ratio(valid_runs[-1]) >= ratio(valid_runs[0]) else 0
-    process_score = analysis + reproduction + validation + convergence
+    def points(group, limit):
+        total = result.get(group + "_total") or 0
+        if total > 0:
+            passed = result.get(group + "_passed") or 0
+            return round(limit * min(1, max(0, passed / total)), 1)
+        return 0 if error else None
 
-    # ③ AI 协作：仅真实模型，衡量"是否真的帮上忙"而非"是否用过"。
-    agent_score = None
-    ai_details = {}
-    if ai_eligible:
-        ai_use = 5 if (prompts and replies) else 0
-        ai_verification = 5 if (replies and any(e["id"] > replies[-1]["id"] and ratio(e) is not None for e in runs)) else 0
-        before = [e for e in valid_runs if replies and e["id"] < replies[-1]["id"]]
-        after = [e for e in valid_runs if replies and e["id"] > replies[-1]["id"]]
-        ai_convergence = 5 if (before and after and ratio(after[-1]) >= ratio(before[-1])) else 0
-        agent_score = ai_use + ai_verification + ai_convergence
-        ai_details = {"ai_use": ai_use, "ai_verification": ai_verification, "ai_convergence": ai_convergence}
-
-    details = {
-        "analysis": analysis, "reproduction": reproduction,
-        "validation": validation, "convergence": convergence,
-        **ai_details,
-    }
+    visible = points("visible", 30)
+    hidden = points("hidden", 40)
     evidence = {}
-    if (task.get("training_target") or {}).get("metric") == "benchmark_score":
+    if benchmark_task:
+        # 独立评估只采信 finalize_submission 查询的同版本已完成任务。
         metrics = json.loads(benchmark["evaluation"] or "{}") if benchmark else {}
         value = metrics.get("benchmark_score")
-        verified = isinstance(value, (int, float)) and 0 <= value <= 100
-        tests = round(20 * result_score / correctness_max, 1) if correctness_max == 50 else 0
-        performance = round(0.3 * value, 1) if verified else 0
-        visible_score = hidden_score = None
-        result_score, correctness_max = round(tests + performance, 1), 50
-        result_note = f"代码测试 {tests}/20 · 独立评估 {performance}/30"
-        if not verified:
-            result_note += "（提交版本无有效评估）"
-        evidence = {"benchmark": {"job_id": benchmark["id"] if benchmark else None,
-                                  "metrics": metrics, "points": performance, "tests": tests}}
-    auto_subtotal = round((result_score or 0) + process_score + (agent_score or 0), 1)
-    evaluated_max = correctness_max + 20 + (15 if agent_score is not None else 0)
+        verified = type(value) in (int, float) and 0 <= value <= 100
+        hidden = round(40 * value / 100, 1) if verified else None
+        evidence["benchmark"] = {"job_id": benchmark["id"] if benchmark else None,
+                                 "metrics": metrics, "points": hidden, "tests": visible}
+
+    hidden_label = "独立评估" if benchmark_task else "隐藏测试"
+    result_note = (f"公开测试 {visible if visible is not None else '待测'}/30 · "
+                   f"{hidden_label} {hidden if hidden is not None else '待测'}/40")
+    if stale:
+        result_note = "最终代码未运行测试，" + result_note
+    elif error:
+        result_note = "语法错误或超时，" + result_note
+    correctness_max = (30 if visible is not None else 0) + (40 if hidden is not None else 0)
+    result_score = round((visible or 0) + (hidden or 0), 1) if correctness_max else None
+
+    # 保留操作证据，不再按笔记长度、编辑次数等另计过程分。
+    prompts = [e for e in events if e["type"] == "agent_prompt" and e["detail"].get("mode") == "live"]
+    replies = [e for e in events if e["type"] == "agent_reply" and e["detail"].get("mode") == "live"]
+    valid_runs = [e for e in runs if e["detail"].get("total") and e["detail"].get("passed") is not None]
+    agent_score = None
+    details = {}
+    if agent_mode() == "live" or prompts or replies:
+        reply = replies[-1]["id"] if replies else None
+        interaction = reply is not None and any(e["id"] < reply for e in prompts)
+        before = [e["detail"] for e in valid_runs if interaction and e["id"] < reply]
+        after = [e["detail"] for e in valid_runs if interaction and e["id"] > reply]
+        improved = bool(before and after and
+                        after[-1]["passed"] * before[-1]["total"] >= before[-1]["passed"] * after[-1]["total"])
+        details = {"ai_use": 5 if interaction else 0, "ai_verification": 5 if after else 0,
+                   "ai_convergence": 5 if improved else 0}
+        agent_score = sum(details.values())
+
+    quality = "代码及注释规范、模块化设计、可维护性与可扩展性"
+    if task.get("role") == "AI 产品经理":
+        quality = "业务目标、风险取舍、验证计划与方案可执行性"
+    elif task.get("training_target"):
+        quality = "数据划分、可复现性、实验对照与代码可维护性"
     return {
-        "result": result_score, "result_visible": visible_score, "result_hidden": hidden_score,
+        "rubric_version": 2, "category_max": {"result": 70, "agent": 15, "quality": 15},
+        "result": result_score, "result_visible": visible, "result_hidden": hidden,
         "result_note": result_note, **evidence,
-        "process": process_score, "agent": agent_score,
-        "quality": None, "quality_comment": None,
-        "auto_subtotal": auto_subtotal, "max_auto": evaluated_max, "framework_auto_max": 85,
-        "checklist": task.get("checklist", []),
-        "details": details,
-        "remark": (result_note + "。仅采用提交版本最后一次成功的独立评估。过程20分、AI协作15分、工程质量15分。") if evidence else (
-            "正确性：公开测试 20 分（验收基线）+ 隐藏测试 30 分（泛化与鲁棒性），由 Docker 隔离执行。"
-            "过程 20 分锚定事件时序（分析→复现→修改→验证→收敛），非字数开关。"
-            "AI 协作 15 分仅计真实模型调用，并要求建议后验证、结果收敛。"
-            "工程质量 15 分请考官在评分界面按题目踩分点人工复核；自动初评不应用于正式招聘决策。"
-        ),
+        "agent": agent_score, "quality": None, "quality_comment": None,
+        "auto_subtotal": round((result_score or 0) + (agent_score or 0), 1),
+        "max_auto": correctness_max + (15 if agent_score is not None else 0), "framework_auto_max": 85,
+        "checklist": task.get("checklist", []), "details": details, "quality_criteria": quality,
+        "remark": (f"正确性 70 分：公开测试 30 分、{hidden_label} 40 分，分别按比例计分。"
+                   "AI 协作 15 分：真实模型交互、回复后复测、通过率不下降各 5 分。"
+                   f"工程质量 15 分：考官结合本题采分点复核{quality}。"),
     }
 
 

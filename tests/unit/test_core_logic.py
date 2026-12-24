@@ -41,8 +41,8 @@ def test_structural_check_does_not_execute_top_level_code(isolated_app):
 @pytest.mark.parametrize(
     ("visible_passed", "hidden_passed", "result_score", "result_visible", "result_hidden", "subtotal"),
     [
-        (4, 4, 40, 20, 20, 75),
-        (4, 6, 50, 20, 30, 85),
+        (4, 4, 56.7, 30, 26.7, 71.7),
+        (4, 6, 70, 30, 40, 85),
     ],
 )
 def test_score_logic(isolated_app, visible_passed, hidden_passed, result_score, result_visible, result_hidden, subtotal):
@@ -65,13 +65,29 @@ def test_score_logic(isolated_app, visible_passed, hidden_passed, result_score, 
     assert score["result"] == result_score
     assert score["result_visible"] == result_visible
     assert score["result_hidden"] == result_hidden
-    assert score["process"] == 20
+    assert "process" not in score
     assert score["agent"] == 15
     assert score["quality"] is None
     assert score["auto_subtotal"] == subtotal
     assert score["max_auto"] == 85
     assert score["framework_auto_max"] == 85
     assert score["checklist"] == ["a", "b"]
+
+
+def test_no_process_points_or_redistribution(isolated_app):
+    score = isolated_app.score_session
+    public = dict(total=4, passed=3, visible_total=4, visible_passed=3)
+    events = [{"type": "tests_ran", "id": 1, "detail": public},
+              {"type": "code_edited", "id": 2, "detail": {}},
+              {"type": "tests_ran", "id": 3, "detail": public}]
+    partial = score(events, public, "长篇作答笔记" * 15, {})
+    assert partial["result_hidden"] is None
+    assert partial["auto_subtotal"] == 22.5
+    assert partial["max_auto"] == 30
+    assert score([], {"status": "timeout"}, "", {})["result"] == 0
+    assert score([], {"status": "runner_error"}, "", {})["result"] is None
+    both = dict(public, hidden_total=8, hidden_passed=6, passed=9, total=12)
+    assert score([], both, "", {})["result"] == 52.5
 
 
 def test_score_result_marks_stale_final_code_as_untested(isolated_app):
@@ -97,8 +113,8 @@ def test_simulated_agent_does_not_award_ai_score(isolated_app):
     )
     assert score["agent"] is None
     assert score["result"] is None
-    assert score["max_auto"] == 20
-    assert score["process"] == score["auto_subtotal"] == 0
+    assert score["max_auto"] == 0
+    assert score["auto_subtotal"] == 0
 
 
 class FakeRedis:

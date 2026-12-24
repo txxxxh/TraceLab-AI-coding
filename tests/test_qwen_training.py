@@ -66,7 +66,7 @@ def test_qwen_exam_report_and_scoring(isolated_app, candidate_client, examiner_c
     isolated_app.finalize_submission(sid)
     benchmark = isolated_app.session_view(sid)["submission"]["score"]["benchmark"]
     assert benchmark["job_id"] == "qwen-job"
-    assert benchmark["points"] == round(30 * 74 / 164, 1)
+    assert benchmark["points"] == round(40 * 74 / 164, 1)
 
 
 def test_multiarith_split_and_judge(tmp_path, monkeypatch):

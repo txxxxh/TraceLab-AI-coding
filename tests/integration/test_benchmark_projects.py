@@ -43,4 +43,4 @@ def test_project_submission(slug, isolated_app, candidate_client, examiner_clien
     server.finalize_submission(sid)
     score = server.session_view(sid)["submission"]["score"]
     assert score["benchmark"]["job_id"] == sid+"0"
-    assert score["result"] == round(value*.3, 1)
+    assert score["result"] == round(value*.4, 1)

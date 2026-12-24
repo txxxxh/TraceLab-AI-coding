@@ -161,10 +161,36 @@ def test_product_review_uses_submitted_rubric(candidate_client, examiner_client)
     attempt = student.post("/api/exams/join", json={"exam_code": exam["exam_code"]}).json()
     url = "/api/sessions/" + attempt["id"]
     result = student.post(url + "/submit").json()
-    assert examiner.post(url + "/grade", json={"quality": 51}).status_code == 422
-    graded = examiner.post(url + "/grade", json={"quality": 50})
+    assert examiner.post(url + "/grade", json={"quality": 16}).status_code == 422
+    graded = examiner.post(url + "/grade", json={"quality": 15})
     assert graded.status_code == 200
-    assert student.get(url).json() == {"status": "submitted", "final": True, "score": result["score"] + 50}
+    assert student.get(url).json() == {"status": "submitted", "final": True, "score": result["score"] + 15}
+
+
+def test_prior_product_rubric_still_applies(candidate_client, examiner_client, isolated_app, monkeypatch):
+    # Simulate an exam submitted and signed before the new scoring framework.
+    with monkeypatch.context() as old:
+        old.setattr(isolated_app, "score_session", lambda *args: {
+            "auto_subtotal": 42, "category_max": {"quality": 50}, "quality": None,
+        })
+        client = candidate_client["client"]
+        sid = client.post("/api/sessions").json()["id"]
+        url = "/api/sessions/" + sid
+        assert client.post(url + "/submit").status_code == 200
+    graded = examiner_client["client"].post(url + "/grade", json={"quality": 47})
+    assert graded.status_code == 200
+    assert graded.json()["submission_integrity"]
+    assert client.get(url).json()["score"] == 89
+
+
+def test_no_credit_for_previous_revision(candidate_client, isolated_app):
+    sid = candidate_client["client"].post("/api/sessions").json()["id"]
+    previous = {"revision": 0, "total": 2, "passed": 2, "visible_total": 1, "visible_passed": 1,
+                "hidden_total": 1, "hidden_passed": 1}
+    with isolated_app.db() as conn:
+        conn.execute("UPDATE sessions SET revision=1,last_result=? WHERE id=?", (json.dumps(previous), sid))
+    isolated_app.finalize_submission(sid)
+    assert isolated_app.session_view(sid)["submission"]["score"]["result"] is None
 
 
 def test_manual_grade_flow_and_integrity(candidate_client, examiner_client):

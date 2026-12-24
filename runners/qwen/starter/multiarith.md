@@ -17,5 +17,5 @@
 ## 验收
 训练和评测合计上限 60 分钟，每场最多训练 5 次。提交前对最终文件版本再训练一次。
 平台只读取 TRAIN_OUTPUT_DIR 根目录的 adapter_model.safetensors 和 adapter_config.json，另存 metrics.json 记录训练指标。使用每层 q_proj、v_proj 的标准无偏置 LoRA，rank 可选 2、4、8、16、32，alpha 固定为 2 倍 rank。
-评测使用起始脚本中的固定英文指令、贪心解码，每题最多 12 个新 token。去掉首尾空白后必须只含 ASCII 数字，按整数值比较。valid 为格式合规数，correct 为答对数，accuracy = correct / 180。无效输出计错。benchmark_score 是百分制准确率，独立评估占 30 分，代码测试占 20 分。
+评测使用起始脚本中的固定英文指令、贪心解码，每题最多 12 个新 token。去掉首尾空白后必须只含 ASCII 数字，按整数值比较。valid 为格式合规数，correct 为答对数，accuracy = correct / 180。无效输出计错。benchmark_score 是百分制准确率，公开测试占 30 分，独立评估占 40 分。
 本机未微调基座按此严格格式答对 2/180，仅 16 条格式合规。挑战目标为至少 36/180。请分别分析格式改善和算术能力，避免把两者混为一谈。

@@ -3,9 +3,9 @@ def test_benchmark_requires_verified_evaluation(isolated_app):
     result = dict(total=4, passed=3, visible_total=2, visible_passed=2,
                   hidden_total=2, hidden_passed=1, benchmark_score=100)
     score = isolated_app.score_session
-    assert score([], result, "", task)["result"] == 14
+    assert score([], result, "", task)["result"] == 30
     job = {"id": "verified", "evaluation": '{"benchmark_score":75}'}
     graded = score([], result, "", task, job)
-    assert graded["result"] == 36.5
+    assert graded["result"] == 60
     assert graded["benchmark"]["job_id"] == "verified"
-    assert score([], result, "", {})["result"] == 35
+    assert score([], result, "", {})["result"] == 50

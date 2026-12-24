@@ -96,6 +96,23 @@ test('renderDiff classifies added/removed/meta/context lines and escapes', () =>
   assert.equal(renderDiff(''), '尚未修改代码');
 });
 
+test('new submissions use three categories and the task-specific review rubric', () => {
+  const score = {
+    rubric_version: 2, category_max: {result:70,agent:15,quality:15},
+    result:52.5, agent:10, auto_subtotal:62.5, framework_auto_max:85,
+    quality_criteria:'实验对照与复现', remark:'评分说明',
+  };
+  const session = { status:'submitted', submission:{ score, at:'2026-12-24T00:00:00Z' } };
+  const html = renderReport(session);
+  assert.match(html, /公开 30 \+ 隐藏 40/);
+  assert.ok(html.includes('52.5<span> / 70</span>'));
+  assert.ok(html.includes('实验对照与复现'));
+  assert.ok(!html.includes('过程方法'));
+  assert.ok(html.includes('max="15"'));
+  score.benchmark = {points:20};
+  assert.match(renderReport(session), /独立评估 40/);
+});
+
 test('renderReport shows integrity warning, checklist, and updated rubric score cards', () => {
   const session = {
     status: 'submitted',
