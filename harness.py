@@ -14,6 +14,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+import expert_runtime
+
 
 class RunStatus(str, Enum):
     CREATED = "created"
@@ -84,6 +86,7 @@ class WorkspaceTools:
         stop_event: threading.Event | None = None,
         image: str | None = None,
         native_tests: bool = False,
+        project: tuple | None = None,
         write_validator: Callable[[str], str] | None = None,
         on_file_written: Callable[[str, str, str], None] | None = None,
     ):
@@ -92,6 +95,7 @@ class WorkspaceTools:
         self.stop_event = stop_event or threading.Event()
         self.image = image or os.environ.get("PYTHON_RUNNER_IMAGE") or "python:3.12-slim"
         self.native_tests = native_tests
+        self.project = project
         self.write_validator = write_validator
         self.on_file_written = on_file_written
 
@@ -232,13 +236,15 @@ class WorkspaceTools:
                 "stderr": "Docker 不可用，出于安全原因未在宿主机执行命令。",
             }
         self.root.chmod(0o755)  # 容器内非特权 uid 需要目录可遍历
+        if not isinstance(timeout, (int, float)) or not 0 < timeout <= (180 if self.project else 30):
+            timeout = 180 if self.project else 30
         name = f"tracelab-harness-{uuid.uuid4().hex}"
         cmd = [
             "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
+            *expert_runtime.sandbox_limits(self.project, "/tmp:rw,nosuid,exec,size=16m" if self.native_tests
+                                           else "/tmp:rw,nosuid,noexec,size=16m"),
             "--user=65534:65534",
-            ("--tmpfs=/tmp:rw,nosuid,exec,size=16m" if self.native_tests else "--tmpfs=/tmp:rw,nosuid,noexec,size=16m"),
             "--mount", f"type=bind,src={self.root},dst=/workspace,readonly",
             "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
             self.image, *command,
@@ -324,6 +330,7 @@ class HarnessRunner:
         max_errors: int = 3,
         image: str | None = None,
         native_tests: bool = False,
+        project: tuple | None = None,
         write_validator: Callable[[str], str] | None = None,
         on_file_written: Callable[[str, str, str], None] | None = None,
         on_event: Callable[[HarnessEvent], None] | None = None,
@@ -334,7 +341,7 @@ class HarnessRunner:
         self.task = task
         self.mode = mode
         self.max_steps = max_steps
-        self.command_timeout = command_timeout
+        self.command_timeout = 180 if project else command_timeout
         self.test_command = test_command or ["python", "-m", "pytest", "-q"]
         self.max_errors = max_errors
         self.status = RunStatus.CREATED
@@ -357,6 +364,7 @@ class HarnessRunner:
             self._stop_event,
             image=image,
             native_tests=native_tests,
+            project=project,
             write_validator=write_validator,
             on_file_written=on_file_written,
         )

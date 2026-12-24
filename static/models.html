@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#181818">
+  <title>TraceLab · 模型管理</title>
+  <link rel="stylesheet" href="/static/models.css">
+  <script defer src="/static/lib/utils.js"></script>
+  <script defer src="/static/models.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="/examiner"><b>T</b> TraceLab</a>
+  <span class="divider">/</span><span>考官工作台</span>
+  <a class="back" href="/examiner">← 返回监考台</a>
+</header>
+<main>
+  <div class="page-title">
+    <div><h1>模型管理</h1><p>为全站 AI 编程助手配置 Chat Completions 接口。</p></div>
+    <span id="account"></span>
+  </div>
+  <section id="access" hidden>
+    <h2>需要模型管理权限</h2>
+    <p>请由站点维护者把你的考官 ID 加入服务器 .env 的 LLM_ADMIN_IDS，多个 ID 之间用英文逗号分隔。变更权限后重启网站。</p>
+    <p>你的考官 ID　<code id="accountId"></code></p>
+  </section>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="line"><h2>模型配置</h2><button id="add" type="button">＋ 新增</button></div>
+      <div id="profiles"></div>
+      <div class="fallback">
+        <div class="line"><strong>环境配置</strong><span id="envBadge" class="badge">使用中</span></div>
+        <p id="defaultModel"></p>
+        <button id="restore" type="button">恢复环境配置</button>
+      </div>
+    </aside>
+    <section>
+      <div class="line"><h2 id="title">新增配置</h2><button id="preset" type="button">填入清华 DeepSeek 预设</button></div>
+      <form id="profile" method="post" action="/api/admin/models" autocomplete="off">
+        <fieldset id="fields">
+          <div class="pair">
+            <label>配置名称<input name="name" maxlength="64" required placeholder="例如 清华 DeepSeek"></label>
+            <label>模型 ID<input name="model" maxlength="160" required placeholder="DeepSeek-V4.1-Flash" spellcheck="false"></label>
+          </div>
+          <label>API 地址<input type="url" name="base_url" maxlength="600" required placeholder="https://madmodel.cs.tsinghua.edu.cn/v1" spellcheck="false"></label>
+          <small id="urlHint">可填 HTTPS 基础地址或完整的 /chat/completions 地址。</small>
+          <label>API Token <span id="tokenState"></span><input type="password" name="api_key" maxlength="16384" placeholder="只填令牌，不带 Bearer" autocomplete="new-password" spellcheck="false"></label>
+          <small>令牌由服务端加密保存。更改 API 地址后必须重新输入。</small>
+          <div class="pair">
+            <label>温度 <span>temperature</span><input type="number" min="0" max="2" step="any" name="temperature" placeholder="默认 0.3"></label>
+            <label>重复惩罚 <span>repetition_penalty</span><input type="number" min="0.01" max="2" step="any" name="repetition_penalty" placeholder="留空不发送"></label>
+          </div>
+          <div class="probe">
+            <div class="line"><h3>连接测试</h3><button id="check" type="button">测试连接</button></div>
+            <p>按当前表单发送最多 3 条简短请求，不包含考生代码，不切换模型。服务商可能计费。</p>
+            <div id="results" aria-live="polite"></div>
+          </div>
+          <div class="actions">
+            <button id="delete" type="button" hidden>删除配置</button>
+            <button id="save" type="submit">保存</button>
+            <button id="activate" class="primary" type="submit">保存并启用</button>
+          </div>
+          <small id="impact">启用后，新的 AI 请求会立即使用该模型，包括正在进行的考试。</small>
+        </fieldset>
+      </form>
+    </section>
+  </div>
+</main>
+</body>
+</html>

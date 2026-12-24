@@ -60,8 +60,14 @@
     return d.toLocaleString(locale || 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
-  // Describe supported backends, independent of live worker availability.
+  function projectCategory(task) {
+    if (task.level === '专家级') return 'expert';
+    return task.tags?.includes('大型工程') ? 'large' : 'regular';
+  }
+
+  // Describe compute requirements independently of worker availability.
   function gpuSupport(task) {
+    if (task?.id === 'expert-liger') return 'GPUsupport · CUDA 评测';
     const backends = task?.training?.backends;
     if (!Array.isArray(backends) || !backends.includes('gpu')) return '';
     return backends.includes('cpu') ? 'GPUsupport · CPU/GPU' : 'GPUsupport · 仅 GPU';
@@ -72,5 +78,5 @@
     return label ? `<span class="gpu-support" title="${label}">GPUsupport</span>` : '';
   }
 
-  return { gpuSupport, gpuBadge, escapeHTML, parseCsrfToken, pad, draftKey, remainingSeconds, formatDuration, formatTime };
+  return { projectCategory, gpuSupport, gpuBadge, escapeHTML, parseCsrfToken, pad, draftKey, remainingSeconds, formatDuration, formatTime };
 });

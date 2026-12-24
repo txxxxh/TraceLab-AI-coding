@@ -18,8 +18,9 @@ function setMessage(message,success=false){$('bankMessage').textContent=message;
 function setDirty(value){dirty=value;$('saveState').textContent=value?'有未保存修改':'未修改';$('saveTask').disabled=!(value||creating)||!selected;$('saveTask').textContent=creating?'创建题目':'保存新版本';}
 function renderList(){
   const query=$('taskSearch').value.trim().toLocaleLowerCase();
-  const visible=catalog.filter(task=>`${task.title} ${task.role} ${task.id} ${TraceLabUtils.gpuSupport(task)}`.toLocaleLowerCase().includes(query));
-  $('taskCount').textContent=String(catalog.length);
+  const group=$('projectCategory').value;
+  const visible=catalog.filter(task=>group==='all'||TraceLabUtils.projectCategory(task)===group).filter(task=>`${task.title} ${task.role} ${task.id} ${TraceLabUtils.gpuSupport(task)}`.toLocaleLowerCase().includes(query));
+  $('taskCount').textContent=String(visible.length);
   $('taskList').innerHTML=visible.length?visible.map(task=>`<button class="bank-task-item ${task.id===selected?.id&&!creating?'selected':''} ${task.active?'':'archived'}" data-id="${escapeHTML(task.id)}"><span class="bank-task-title"><strong>${escapeHTML(task.title)}</strong>${task.active?'':'<span class="bank-task-archived">已归档</span>'}</span><span class="bank-task-meta"><span>${escapeHTML(task.role)}</span><span>${task.level==='初级'?'模拟':'正式'} · ${escapeHTML(task.level)}</span>${TraceLabUtils.gpuBadge(task)}<span class="bank-task-version">v${task.version}</span></span></button>`).join(''):'<p class="bank-empty">没有匹配的题目</p>';
   $('taskList').querySelectorAll('[data-id]').forEach(button=>button.addEventListener('click',()=>selectTask(button.dataset.id)));
 }
@@ -82,6 +83,7 @@ function downloadTask(){
 }
 
 $('taskSearch').addEventListener('input',renderList);
+$('projectCategory').addEventListener('change',renderList);
 $('taskDefinition').addEventListener('input',()=>{setDirty(true);try{const data=JSON.parse($('taskDefinition').value);$('editorTitle').textContent=data.title||data.id||'题目定义';}catch(_){}});
 $('newTask').addEventListener('click',newTask);
 $('saveTask').addEventListener('click',saveTask);

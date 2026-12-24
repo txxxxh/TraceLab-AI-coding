@@ -1,0 +1,19 @@
+{
+  "title": "小语言模型的融合损失与显存优化",
+  "project": "Liger Kernel",
+  "goal": "补齐多种 Transformer 前向计算路径，在训练中按条件跳过完整 logits 的物化，使用融合线性层与交叉熵，并保持推理和缓存接口兼容。",
+  "challenge": "前向损失一致还不够。反向梯度、掩码、标签移位与推理输出都要正确。显存优化必须在相同硬件和输入下验证。",
+  "track": "GPU · 深度学习系统",
+  "adaptation": "先使用 Qwen 系列的随机初始化微型配置，在固定 GPU Worker 上校准。预装 PyTorch、Triton 等依赖，冻结参照实现。现有 LoRA 适配器评测需另加算子验证流程。",
+  "extra_case": "对相同随机参数比较损失、梯度及推理输出，覆盖不同序列长度和忽略标签。通过正确性门槛后，再在相同精度和批大小下重复测峰值显存。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "linkedin__Liger-Kernel.c856fbab.test_mini_models.96209d55.lv1",
+  "base_commit": "c856fbab96e56d221f5eb617e3f99eba38a9d619",
+  "repo": "linkedin/Liger-Kernel",
+  "test_files": [
+    "test_qwen.py"
+  ],
+  "count": 56,
+  "source_bytes": 249444
+}

@@ -1,0 +1,19 @@
+{
+  "title": "多维坐标变换、索引选择与数据合并",
+  "project": "Xarray",
+  "goal": "补全坐标变换、坐标容器、索引过滤、合并与展示相关接口。保证多维数据重排后，坐标、数据值和索引仍对应。",
+  "challenge": "同一维度可能带有多个关联坐标。按标签选择、冲突检测和合并顺序不能破坏索引完整性。",
+  "track": "科学计算 · 数据系统",
+  "adaptation": "固定 NumPy 和 Xarray 版本，先限制到二维与三维内存数组。将高内存的后端集成回归从单次代码测试分离。",
+  "extra_case": "让两组坐标覆盖相同区域但维度顺序不同。先变换再选择，与显式算出的目标位置比对，并测试索引冲突时原对象是否被改写。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "pydata__xarray.97f3a746.test_coordinate_transform.6cacb660.lv1",
+  "base_commit": "97f3a7465a66638f68129581b658853a3992dd89",
+  "repo": "pydata/xarray",
+  "test_files": [
+    "xarray/tests/test_coordinate_transform.py"
+  ],
+  "count": 98,
+  "source_bytes": 2001168
+}

@@ -1,0 +1,5 @@
+FROM tracelab-qwen:1
+RUN python -m pip install --disable-pip-version-check --no-cache-dir pytest==8.4.2
+ENV TRITON_CACHE_DIR=/tmp/triton TORCHINDUCTOR_CACHE_DIR=/tmp/torch HOME=/tmp CUDA_CACHE_PATH=/tmp/nv
+WORKDIR /workspace
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev && apt-get clean

@@ -12,3 +12,7 @@
   font: 14px/1.75 system-ui, sans-serif; padding: 12px; background: #80808012;
 }
 .task-dialog:has(.training-guide[open]) { max-height: 88vh; overflow-y: auto; }
+.bank-list-panel #projectCategory {
+  display:block; width:100%; margin:6px 0 8px; border-radius:6px; border:1px solid #35465c;
+  color:#d7e3f5; background:#1a2330; padding:8px; font-size:13px;
+}
