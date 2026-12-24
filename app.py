@@ -34,6 +34,7 @@ from dotenv import load_dotenv
 import model_manager
 from tasks import TASKS, get_task, public_task, recommend_tasks
 from harness import HarnessEvent, HarnessRunner, RunStatus, ScriptedModelController, TERMINAL_STATES
+import expert_runtime
 from admin_access import (EXAMINER_PERMISSIONS, can, create_audit_table, home_for,
                           migrate_postgres_users, migrate_sqlite_users, permissions_for)
 
@@ -627,8 +628,17 @@ def validate_task_definition(data, expected_id=None):
 
     if any(not valid_path(path) or not isinstance(content, str) for path, content in starter.items()):
         raise HTTPException(422, "starter 的文件路径或内容无效")
-    if sum(len(content.encode()) for content in starter.values()) > 3_000_000:
-        raise HTTPException(422, "题目初始文件总长度不能超过 3 MB")
+    project = expert_runtime.profile(task)
+    if project or task_id in expert_runtime.PROJECTS or task["level"] == "专家级":
+        original = next((t for t in TASKS if t["id"] == task_id), None)
+        if (not project or not original or not task.get("repository") or task.get("runtime") != "python"
+                or task.get("hidden_tests") != original["hidden_tests"]
+                or task.get("editable") != original["editable"]
+                or any(starter.get(k) != original["starter"][k] for k in ("tests/run.py", "tests/runner.json"))):
+            raise HTTPException(422, "专家题必须使用已安装的项目、运行器与验收资源")
+    size_limit = 16 if project else 3
+    if sum(len(content.encode()) for content in starter.values()) > size_limit * 1_000_000:
+        raise HTTPException(422, f"题目初始文件总长度不能超过 {size_limit} MB")
     if task.get("assets"):
         original = next((t for t in TASKS if t["id"] == task_id), {})
         if original.get("assets") != task["assets"] or not set(task["assets"]) <= starter.keys():
@@ -660,7 +670,7 @@ def validate_task_definition(data, expected_id=None):
     task["runtime"] = runtime
     default_images = {"python": PYTHON_RUNNER_IMAGE, "node": "node:22-slim",
                       "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
-    default_image = default_images[runtime]
+    default_image = expert_runtime.image(task) if project else default_images[runtime]
     if task.get("image", default_image) != default_image:
         raise HTTPException(422, "题目只能使用服务端配置的隔离评测镜像")
     task["image"] = default_image
@@ -713,6 +723,8 @@ def validate_task_definition(data, expected_id=None):
     else:
         default_command = (["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
                            if runtime == "python" else ["node", "--test"])
+        if project:
+            default_command = expert_runtime.COMMAND.copy()
         if runtime == "node" and task.get("repository"):
             default_command = ["node","--test","tests/public.test.js"]
         if task.get("test_command", default_command) != default_command:
@@ -724,9 +736,9 @@ def validate_task_definition(data, expected_id=None):
     if not valid_path(hidden_path) or hidden_path in starter:
         raise HTTPException(422, "hidden_test_path 无效或与初始文件冲突")
     task["hidden_test_path"] = hidden_path
-    encoded_size = len(json.dumps(task, ensure_ascii=False))
-    if encoded_size > 4_000_000:
-        raise HTTPException(422, "题目定义不能超过 4 MB")
+    encoded_size = len(json.dumps(task, ensure_ascii=False).encode("utf8"))
+    if encoded_size > (18_000_000 if project else 4_000_000):
+        raise HTTPException(422, f"题目定义不能超过 {18 if project else 4} MB")
     return task
 
 
@@ -1120,7 +1132,7 @@ def session_view(sid, *, candidate=False):
 
 class SaveFile(BaseModel):
     path: str
-    content: str = Field(max_length=300_000)
+    content: str = Field(max_length=1_000_000)
     revision: int | None = Field(default=None, ge=0)
 
 
@@ -1946,6 +1958,8 @@ def workspace_root(task):
 def validate_workspace_path(task, raw_path):
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 240 or "\\" in raw_path:
         raise HTTPException(422, "无效的工作区路径")
+    if expert_runtime.profile(task) and raw_path not in task["editable"]:
+        raise HTTPException(422, "专家题仅能修改题目列出的源码与报告")
     path = PurePosixPath(raw_path)
     root = workspace_root(task)
     parts = path.parts
@@ -1984,6 +1998,8 @@ def save_file(sid: str, data: SaveFile, request: Request):
         raise HTTPException(409, detail={"message": "服务器上已有更新版本，请先合并再保存", "revision": r["revision"],
                                          "files": json.loads(r["files"])})
     task = task_for(r["task_id"], r["task_version"])
+    if not expert_runtime.profile(task) and len(data.content) > 300_000:
+        raise HTTPException(422, "文件超过原有 300000 字符上限")
     if data.path in task["starter"] and data.path not in task["editable"]:
         raise HTTPException(403, "该文件只读")
     path = validate_workspace_path(task, data.path)
@@ -2324,6 +2340,7 @@ def read_project_asset(sid: str, path: str, request: Request):
 
 
 def materialize_assets(task, root):
+    expert_runtime.stage(task, root)
     # Resource placeholders stay small in the database, browser and Git history.
     for name in task.get("assets", {}):
         target = root / name
@@ -2379,21 +2396,35 @@ def isolated_tests(task, files):
             hidden_command = ["python", "-B", "-m", "unittest", "discover", "-s", "tests",
                               "-p", hidden_path.rsplit("/", 1)[-1], "-v"]
 
+        project = expert_runtime.profile(task)
+        if project:
+            image = expert_runtime.image(task)
+            visible_command = expert_runtime.COMMAND
+            hidden_command = [*visible_command, "hidden"]
+
         def run(command):
             """在受限容器内执行一次测试并解析通过/总数；Docker 异常时返回 None。"""
             tmpfs_options = "/tmp:rw,nosuid,exec,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
-            cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
+            name = f"tracelab-check-{uuid.uuid4().hex}"
+            limits = expert_runtime.sandbox_limits(project, tmpfs_options)
+            cmd = ["docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                   "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
-                   "--user=65534:65534", f"--tmpfs={tmpfs_options}",
+                   *limits, "--user=65534:65534",
                    "--mount", f"type=bind,src={work},dst=/workspace,readonly",
                    "--workdir", "/workspace", "-e", "PYTHONDONTWRITEBYTECODE=1",
                    image, *command]
             start = time.monotonic()
+            deadline = 180 if project else 18
             try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=18, check=False)
+                p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf8",
+                                   errors="replace", timeout=deadline, check=False)
             except subprocess.TimeoutExpired:
-                return {"status": "timeout", "summary": "执行超时（18 秒）", "passed": 0, "total": 0, "output": ""}
+                try:
+                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                return {"status": "timeout", "summary": f"执行超时（{deadline} 秒）",
+                        "passed": 0, "total": 0, "output": ""}
             except OSError:
                 return None
             output = (p.stdout + "\n" + p.stderr)[-9000:]
@@ -2401,6 +2432,8 @@ def isolated_tests(task, files):
                 p.returncode in (126, 127, 255) and output.lstrip().startswith(("exec /", "docker:"))
             ):
                 return runner_error(output, hint)
+            if project:
+                return expert_runtime.result((p.stderr + "\n" + p.stdout)[-9000:], p.returncode, project[-1] if command == hidden_command else 3)
             if runtime == "node":
                 total_match = re.search(r"# tests (\d+)", output)
                 pass_match = re.search(r"# pass (\d+)", output)
@@ -2430,22 +2463,29 @@ def isolated_tests(task, files):
 
         hint = ("请先运行 ./start.sh 构建评测镜像。" if runtime in ("python", "c", "cpp") else f"请先拉取 {image} 镜像。")
 
+        if project:
+            hint = f"请检查专家题镜像 {image} 与运行环境。"
         # 3) 公开测试（隐藏测试此时尚未写入，绝不暴露给考生）
         visible = run(visible_command)
         if visible is None:
-            return check
+            return runner_error('', hint) if project else check
+        if visible["status"] == "timeout":
+            return visible
         if visible["total"] is None:
             return runner_error(visible["output"], hint)
 
         # 4) 写入并单独执行隐藏测试，得到独立的公开/隐藏通过率
-        hidden_file = work / hidden_path
-        hidden_file.parent.mkdir(parents=True, exist_ok=True)
-        hidden_file.write_text(task["hidden_tests"], encoding="utf-8")
+        if project:
+            expert_runtime.stage(task, work, hidden=True)
+        else:
+            hidden_file = work / hidden_path
+            hidden_file.parent.mkdir(parents=True, exist_ok=True)
+            hidden_file.write_text(task["hidden_tests"], encoding="utf-8")
         hidden = run(hidden_command)
         if hidden is None or hidden["total"] is None:
             return runner_error("", hint)
         # A timeout must not turn 3/3 public cases into a full pass.
-        if hidden["status"] == "timeout" and visible["total"] and not task.get("hidden_test_count"):
+        if hidden["status"] == "timeout" and (project or not task.get("hidden_test_count")):
             return hidden
         if hidden["status"] == "timeout" and task.get("hidden_test_count"):
             hidden["total"] = task["hidden_test_count"]
@@ -2513,12 +2553,14 @@ def run_terminal_container(work, task, command, cwd):
                       "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
     image = task.get("image", default_images.get(runtime, PYTHON_RUNNER_IMAGE))
     tmpfs_options = "/tmp:rw,nosuid,exec,size=16m" if runtime in ("c", "cpp") else "/tmp:rw,nosuid,noexec,size=16m"
+    project = expert_runtime.profile(task)
+    if project:
+        image = expert_runtime.image(task)
     name = f"tracelab-term-{uuid.uuid4().hex}"
     docker_cmd = [
         "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--memory=128m", "--memory-swap=128m", "--cpus=0.5", "--pids-limit=64",
-        "--user=65534:65534", f"--tmpfs={tmpfs_options}",
+        *expert_runtime.sandbox_limits(project, tmpfs_options), "--user=65534:65534",
         "--mount", f"type=bind,src={work},dst=/workspace,readonly",
         "--workdir", f"/workspace/{cwd}" if cwd else "/workspace",
         "-e", "PYTHONDONTWRITEBYTECODE=1", image, "sh", "-lc", command,
@@ -2549,8 +2591,9 @@ def run_terminal_container(work, task, command, cwd):
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
     timed_out = False
+    deadline = 180 if project else TERMINAL_TIMEOUT_SECONDS
     try:
-        process.wait(timeout=TERMINAL_TIMEOUT_SECONDS)
+        process.wait(timeout=deadline)
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
@@ -2568,7 +2611,7 @@ def run_terminal_container(work, task, command, cwd):
 
     text = output.decode("utf-8", errors="replace")
     if timed_out:
-        return {"cwd": cwd, "exit_code": 124, "status": "timeout", "output": text + "\n执行超时（10 秒）"}
+        return {"cwd": cwd, "exit_code": 124, "status": "timeout", "output": text + f"\n执行超时（{deadline} 秒）"}
     if output_limited.is_set():
         return {"cwd": cwd, "exit_code": 125, "status": "output_limit", "output": text + "\n输出过长，已截断"}
     return {"cwd": cwd, "exit_code": process.returncode, "status": "finished", "output": text}
@@ -2917,6 +2960,11 @@ class QwenModelController:
         priority = [path for path in files if path in self.readme or path.startswith("tests/")]
         priority.extend(path for path in self.editable_files[:2] if path in files)
         files = list(dict.fromkeys(priority + list(files)))
+        if "docs/scope.md" in files and "tests/runner.json" in files:
+            system += ("\n本题为离线专家工程。先读取 docs/scope.md 和 tests/test_public.py，"
+                       "用 search_files 查询 docs/upstream.md 中所需接口，勿猜测路径。"
+                       "不可通过 run_command 写入只读工作区。使用 edit_file 或 write_file 逐模块改动，"
+                       "每完成一部分运行 run_tests 获取真实结果。不要改测试或规避验收。")
         if "repo/replay.h" in files and "EXAM_REPLAY" in self.readme and self.editable_files:
             system += ("\n本题 repo/replay.h 仅声明接口，与 tests/ 下文件均只读，绝不能写入。"
                        "实现位置为以下两个可编辑 .cpp 文件开头的 #ifdef EXAM_REPLAY 分支：\n"
@@ -3158,6 +3206,8 @@ def _harness_get(run_id, request):
 
 
 def _harness_runtime_config(task):
+    if expert_runtime.profile(task):
+        return expert_runtime.image(task), expert_runtime.COMMAND.copy()
     runtime = task.get("runtime", "python")
     default_images = {"python": PYTHON_RUNNER_IMAGE, "node": "node:22-slim",
                       "c": GCC_RUNNER_IMAGE, "cpp": GCC_RUNNER_IMAGE}
@@ -3381,6 +3431,7 @@ async def run_agent_loop(sid: str, data: AgentLoopRequest, request: Request):
         max_steps=data.max_steps,
         test_command=test_command,
         native_tests=task_obj.get("runtime") in ("c", "cpp"),
+        project=expert_runtime.profile(task_obj),
         image=image,
         write_validator=lambda p: _validate_agent_write_path(task_obj, p),
         on_file_written=on_file_written,
@@ -3504,6 +3555,7 @@ def start_harness(data: HarnessStart, request: Request):
         max_steps=data.max_steps,
         test_command=test_command,
         native_tests=task_obj.get("runtime") in ("c", "cpp"),
+        project=expert_runtime.profile(task_obj),
         image=image,
         write_validator=lambda p: _validate_agent_write_path(task_obj, p),
     )

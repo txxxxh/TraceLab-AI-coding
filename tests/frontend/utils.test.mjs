@@ -78,3 +78,12 @@ test('GPU labels follow supported backends, not arbitrary tags', async () => {
   assert.equal(gpuSupport({training:{backends:['gpu']}}), 'GPUsupport · 仅 GPU');
   assert.match(gpuBadge({training:{backends:['gpu','cpu']}}), /CPU\/GPU/);
 });
+
+test('expert category and CUDA evaluation stay separate from training jobs', async () => {
+  const {projectCategory,gpuSupport} = await import('../../static/lib/utils.mjs');
+  assert.equal(projectCategory({tags:['大型工程'],level:'专家级'}), 'expert');
+  assert.equal(projectCategory({tags:['大型工程'],level:'高级'}), 'large');
+  assert.equal(projectCategory({level:'中级'}), 'regular');
+  assert.equal(gpuSupport({id:'expert-liger'}), 'GPUsupport · CUDA 评测');
+  assert.equal(gpuSupport({id:'expert-wheel'}), '');
+});

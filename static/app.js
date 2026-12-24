@@ -276,8 +276,8 @@ function updateHeader() {
     $('readOnlyFlag').textContent=agentStreaming?'AI 执行中':editable?'可编辑':'只读';
     $('editorFoot').textContent=editable?'UTF-8 · 自动保存':currentFile.endsWith('.md')?'Markdown · 只读':'UTF-8 · 只读';
   }
-  $('newFolderBtn').disabled=locked;
-  $('newFileBtn').disabled=locked;
+  $('newFolderBtn').disabled=locked||session?.task?.level==='专家级';
+  $('newFileBtn').disabled=locked||session?.task?.level==='专家级';
   document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=locked||agentStreaming||session.ai_used>=session.ai_limit);
   clock();
 }
@@ -336,9 +336,11 @@ function renderTask(){
   $('taskRole').textContent=[session.task.role,session.task.level,support].filter(Boolean).join(' · ');
   const guide=$('trainingGuide');
   const readme=session.files?.['README.md'] || session.task.starter?.['README.md'];
-  guide.hidden=!(session.task.training && readme);
+  const expert=session.task.level==='专家级';
+  guide.hidden=!((session.task.training || expert) && readme);
+  guide.querySelector('summary').textContent=expert?'工程范围、依赖与验收要求':'数据来源、获取方式与参考方法';
   guide.open=false;
-  $('trainingReadme').textContent=guide.hidden?'':readme;
+  $('trainingReadme').textContent=guide.hidden?'':readme+(expert?'\n'+(session.files['docs/scope.md']||''):'');
 }
 function renderFileTree(){
   if(!session)return;
@@ -347,7 +349,7 @@ function renderFileTree(){
     path.toLowerCase().includes(query)||text.toLowerCase().includes(query))):session.files;
   const tree=$('fileTree');
   $('workspaceFileCount').textContent=String(Object.keys(files).length);
-  $('workspaceHint').textContent=`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
+  $('workspaceHint').textContent=session.task.level==='专家级'?'仅开放指定源码与报告，详见 docs/scope.md':`只能在 ${sourceRoot()}/ 下新建文件或文件夹`;
   const root={folders:new Map(),files:[]};
   const folderPaths=new Set(query?[]:(session.directories||[]));
   Object.keys(files).forEach(path=>{
@@ -395,8 +397,8 @@ function renderFileTree(){
     if(collapsed)foldedFolders.add(selectedFolder);else foldedFolders.delete(selectedFolder);
     button.querySelector('.folder-caret').textContent=collapsed?'▸':'▾';
   }));
-  $('newFolderBtn').disabled=session.status!=='active';
-  $('newFileBtn').disabled=session.status!=='active';
+  $('newFolderBtn').disabled=session.status!=='active'||session.task.level==='专家级';
+  $('newFileBtn').disabled=session.status!=='active'||session.task.level==='专家级';
 }
 function sourceRoot(){return session?.task?.editable?.[0]?.split('/')[0]||'app';}
 function isEditableFile(path){
@@ -430,7 +432,7 @@ function renderFile() {
 function updateMiniTest(){
   const r=session?.last_result;
   if (!r){$('testMiniState').textContent='尚未执行测试';return;}
-  const text=r.passed===null?'仅结构校验':`${r.passed}/${r.total} 测试通过`;
+  const text=r.status==='timeout'?'测试超时':r.status==='runner_error'?'评测环境异常':r.passed===null?'仅结构校验':`${r.passed}/${r.total} 测试通过`;
   $('testMiniState').textContent=text;
 }
 function drawChat(){

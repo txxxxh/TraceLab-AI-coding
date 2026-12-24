@@ -1,0 +1,19 @@
+{
+  "title": "跨文档站点的符号索引与引用解析",
+  "project": "Sphinx",
+  "goal": "为多个独立构建的文档站点实现跨站引用。加载不同版本的 objects.inv，读取压缩索引，处理过期缓存，并从多个项目中找到正确的链接目标。",
+  "challenge": "同名符号、显式指定的目标站点、域回退和相对路径解析会互相影响。要让命令行工具与实际文档构建得到一致结果。",
+  "track": "后端 · 文档工具",
+  "adaptation": "用本地索引文件、可控时钟和模拟 HTTP 响应替代外网。保留真实构建器，验收最终生成的 HTML 链接及诊断信息。",
+  "extra_case": "两个库定义同名函数，一份索引过期，另一份更新了锚点。分别做冷构建、增量构建及显式站点引用，核对链接与缓存读写次数。",
+  "dataset": "LiberCoders/FeatureBench",
+  "dataset_revision": "76b4a4566e04f4bcc13c35125d4f301791efa736",
+  "instance_id": "sphinx-doc__sphinx.e347e59c.test_ext_intersphinx.04901873.lv1",
+  "base_commit": "e347e59ccc27a646c974526252e39a63870f6ea3",
+  "repo": "sphinx-doc/sphinx",
+  "test_files": [
+    "tests/test_ext_intersphinx/test_ext_intersphinx.py"
+  ],
+  "count": 532,
+  "source_bytes": 6517327
+}
