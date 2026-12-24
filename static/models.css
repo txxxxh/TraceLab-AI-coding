@@ -1,0 +1,70 @@
+:root {
+  color-scheme: dark;
+  font: 14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
+  color: #e8eaef;
+  background: #161719;
+  --muted: #abb1bb;
+  --line: #35393f;
+  --blue: #80baff;
+  --panel: #202225;
+}
+* {box-sizing: border-box}
+[hidden] {display:none!important}
+body,h1,h2,h3,p {margin:0}
+header,.brand,.page-title,.line,.actions {display:flex; align-items:center; gap:12px}
+header {min-height:54px; border-bottom:1px solid var(--line); padding:0 3%; color:var(--muted); background:#1a1b1e}
+a {text-decoration:none; color:inherit}
+.brand {font-weight:650; color:white; gap:9px; font-size:16px}
+.brand b {background:#2563eb; border-radius:5px; width:28px; line-height:28px; text-align:center}
+.back {margin-left:auto; color:var(--blue)}
+.divider {color:#62666f}
+main {width:min(1080px,94vw); margin:32px auto 60px}
+.page-title,.line {justify-content:space-between; flex-wrap:wrap}
+.page-title {margin-bottom:22px}
+h1 {font-size:25px; letter-spacing:.03em}
+h2 {font-size:17px}
+h3 {font-size:14px}
+p,small,label span,#account {color:var(--muted); overflow-wrap:anywhere}
+p {margin-top:5px}
+#notice {margin:0 0 14px; color:#80d9b1}
+#notice:empty {display:none}
+#notice.error,.bad {color:#ffac9f}
+#workspace {display:grid; grid-template-columns:minmax(220px,30%) minmax(0,1fr); gap:18px; align-items:start}
+aside,section {padding:22px; background:var(--panel); border:1px solid var(--line); border-radius:10px; min-width:0}
+aside {padding:17px}
+button,input {font:inherit; color:inherit; border-radius:6px; border:1px solid #464b53; padding:7px 13px}
+button {background:#2c3036; cursor:pointer; white-space:nowrap}
+button:hover:enabled {border-color:#83a8d7}
+button:disabled {opacity:.56; cursor:wait}
+button:focus-visible,input:focus-visible {outline:2px solid var(--blue); outline-offset:2px}
+.primary {background:#1868cc; border-color:#3077cc; color:white}
+#preset,#add,#check {color:var(--blue); font-size:13px}
+#profiles {margin:16px 0}
+.item {width:100%; padding:12px; text-align:left; background:transparent; white-space:normal; overflow-wrap:anywhere; border-color:transparent}
+.item + .item {margin-top:5px}
+.item.selected {background:#203553; border-color:#4274ab}
+.item small {display:block; margin-top:4px}
+.badge {color:#8ae4b8; background:#173e31; border:1px solid #295d4a; border-radius:4px; font-size:11px; padding:1px 6px}
+.fallback {padding:14px 6px 0; border-top:1px solid var(--line)}
+.fallback p,.probe p {font-size:13px; margin-bottom:10px}
+fieldset {margin:0; padding:0; border:none; min-width:0}
+.pair {display:grid; grid-template-columns:1fr 1fr; gap:14px}
+label {display:block; margin-top:17px; font-weight:550; min-width:0}
+label span {font-weight:400; font-size:12px}
+input {width:100%; display:block; margin:6px 0; min-height:41px; background:#17191d; font-weight:400}
+input::placeholder {color:#868c96}
+.probe {margin:17px 0 20px; border:1px solid var(--line); border-radius:7px; padding:14px 16px; background:#1a1c1f}
+.probe p {margin:7px 0 0}
+#results>div {display:grid; grid-template-columns:92px 1fr; gap:9px; margin-top:9px; font-size:13px}
+.ok {color:#86dfb0}
+.actions {justify-content:flex-end; flex-wrap:wrap; gap:8px}
+#delete {margin-right:auto; color:#ffa195; background:transparent}
+#impact {display:block; margin-top:10px; text-align:right}
+@media(max-width:760px) {
+  #workspace,.pair {grid-template-columns:1fr}
+  .pair {gap:0}
+  header>span {display:none}
+  main {margin-top:20px}
+  section,aside {padding:15px}
+  .actions button {flex:1}
+}
