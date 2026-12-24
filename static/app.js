@@ -281,7 +281,7 @@ function updateHeader() {
   document.querySelectorAll('.prompt-suggestions button').forEach(b=>b.disabled=locked||agentStreaming||session.ai_used>=session.ai_limit);
   clock();
 }
-function countLines(){const editor=$('codeEditor'); const n=editor.value.split('\n').length;$('lineGutter').textContent=Array.from({length:n},(_,i)=>i+1).join('\n');}
+function countLines(){window.paintEditor?.(currentFile);const editor=$('codeEditor'); const n=editor.value.split('\n').length;$('lineGutter').textContent=Array.from({length:n},(_,i)=>i+1).join('\n');}
 function setSaveState(message){ $('saveState').textContent=message; }
 function fileAppearance(path){
   if(path.endsWith('.md'))return {label:'M',kind:'markdown'};
@@ -923,7 +923,6 @@ function setup(){
     await saveCode();
     notify(`已撤销 AI 对 ${currentFile} 的修改`);
   });
-  $('codeEditor').addEventListener('scroll',()=>{$('lineGutter').scrollTop=$('codeEditor').scrollTop;});
   $('codeEditor').addEventListener('keydown',(e)=>{if(e.key==='Tab'&&!e.shiftKey&&!$('codeEditor').readOnly){e.preventDefault();const t=e.target;const s=t.selectionStart;const end=t.selectionEnd;t.setRangeText('    ',s,end,'end');t.dispatchEvent(new Event('input'));}});
   $('analysisNotes').addEventListener('input',scheduleNoteSave);
   $('runTestsBtn').addEventListener('click',runTests);

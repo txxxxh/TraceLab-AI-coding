@@ -1,0 +1,49 @@
+#ideShell {
+  --paper:#1e1e1e; --ink:#d4d4d4; --selection:#264f78;
+  --syntax-comment:#78a568; --syntax-string:#ce9178; --syntax-number:#b5cea8;
+  --syntax-control:#c586c0; --syntax-keyword:#569cd6; --syntax-function:#dcdcaa;
+  --syntax-type:#4ec9b0; --syntax-name:#9cdcfe;
+}
+#ideTheme {background:transparent;color:#ffd580;border:1px solid #676767;font-size:18px;padding:2px 8px;cursor:pointer}
+#ideTheme[aria-pressed=true] {background:#fff;color:#365881;border-color:#aebbc9}
+#codeSurface {position:relative;background:var(--paper)}
+#codeColors, #codeEditor {
+  font:13px/21px ui-monospace,SFMono-Regular,Consolas,monospace;
+  font-variant-ligatures:none;letter-spacing:normal;white-space:pre;tab-size:4;
+  padding:14px 18px 14px 0;box-sizing:border-box;color:var(--ink);background:transparent;
+}
+#codeColors {position:absolute;inset:0 0 0 48px;overflow:hidden;pointer-events:none;user-select:none}
+#codeEditor {position:relative;caret-color:var(--ink)}
+#codeEditor.colored {color:transparent}
+#codeEditor.colored::selection {background:color-mix(in srgb,var(--selection) 65%, transparent);color:transparent}
+#codeEditor:read-only {opacity:1}
+#ideShell[data-theme=light] {
+  color-scheme:light; --paper:#fff; --ink:#202020; --selection:#add6ff;
+  --syntax-comment:#008000; --syntax-string:#a31515; --syntax-number:#098658;
+  --syntax-control:#af00db; --syntax-keyword:#0000ff; --syntax-function:#795e26;
+  --syntax-type:#267f99; --syntax-name:#001080;
+  color:#252b35;background:white;
+}
+#ideShell[data-theme=light] :is(.ide-titlebar,.activity-bar,.explorer,.agent-pane,.editor-tabs,.editor-toolbar,.notes-panel,.agent-head,.task-brief,.agent-input,.prompt-suggestions,.agent-connection,.test-console,.terminal-panel,.terminal-panel-head,.terminal-top,.training-panel) {
+  background:#f3f4f6;color:#273343;border-color:#d5d9df
+}
+#ideShell[data-theme=light] :is(.editor-pane,.editor-tab.active,.editor-breadcrumb,.agent-chat,.file-tree,.terminal-output,.terminal-input-row,.chat-start,.agent-message,.test-console pre,textarea:not(#codeEditor),input,select) {
+  background:white;color:#242d38;border-color:#d5d9df
+}
+#ideShell[data-theme=light] :is(.ide-brand,.ide-exam-title,.ide-exam-title strong,.agent-head strong,.notes-panel strong,.explorer-header,.chat-start strong,.task-brief strong,.tree-folder,.file-tree button,#lineGutter,#fileTabTitle) {color:#354354}
+#ideShell[data-theme=light] :is(.explorer-hint,.chat-start p,.ide-exam-title span,.agent-connection span,.notes-panel span,#fileBreadcrumb,#testMiniState,#sessionLabel,small) {color:#556374}
+#ideShell[data-theme=light] :is(.activity-bar,.explorer,.editor-toolbar,.agent-pane,.terminal-panel,.test-console) button:not(.primary-btn):not(#sendPrompt) {
+  background:transparent;color:#284463;border-color:#bbc7d2
+}
+#ideShell[data-theme=light] :is(.activity-bar,.explorer,.editor-toolbar,.agent-pane) button:is(:hover,.active,.selected) {background:#dcecff;color:#063a78}
+#ideShell[data-theme=light] #saveState {color:#186539}
+#ideShell[data-theme=light] #timer {color:#995000;background:#fff5dc}
+#ideShell[data-theme=light] :is(.bubble,.bubble-body,.bubble-label,.diff-surface,.diff-line.context,.diff-num,#stateBadge) {color:#253246;background:#f4f7fb;border-color:#ced9e2}
+#ideShell[data-theme=light] .bubble.user .bubble-body {background:#e0edff}
+#ideShell[data-theme=light] .diff-line.add {color:#135528;background:#dcfce1}
+#ideShell[data-theme=light] .diff-line.del {color:#8a2020;background:#ffe2e2}
+#ideShell[data-theme=light] .diff-line :is(.diff-num,.diff-sign) {color:inherit;background:transparent}
+@media (forced-colors:active) {
+  #codeColors {display:none}
+  #codeEditor.colored {color:CanvasText}
+}
